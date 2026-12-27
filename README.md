@@ -1,0 +1,256 @@
+# AI Legacy Lab
+
+Tools that let Claude build and test software on legacy systems (old Windows
+and DOS) in virtual machines, under its own control. Each machine runs in
+QEMU (software emulation: slow, but records sound and emulates old sound
+cards) or VirtualBox (VT-x: many times faster, with saved running states).
+
+- **`labctl`** (host): creates, starts and stops machines, runs commands in
+  them, copies files, takes screenshots, presses keys and records sound.
+- **`labagent`** (guest): runs inside each machine and does what `labctl`
+  asks, over the guest's COM1. The guest needs no network.
+
+The code lives here; the machines and everything they use live in the lab's
+data folder, which `AILAB_HOME` names (here `D:\Lab` as an example):
+
+```
+D:\Lab\
+  machines\   one NAME.json per machine (its settings)
+  disks\      one NAME.qcow2 (QEMU) or NAME.vdi (VirtualBox) per machine
+  vbox\       VirtualBox's settings for the lab (VBOX_USER_HOME), and its
+              machines' settings, logs and snapshots in vbox\machines\NAME
+  backups\    compressed disk copies (labctl backup)
+  share\      shown to every guest as a disk (labagent.exe is copied here)
+  out\        screenshots and recordings
+  run\        state and logs of running machines
+```
+
+Install media are used where they are, read-only: `labctl` never copies them.
+
+**Roles:** VirtualBox machines are for development (compilers and SDKs are
+installed in them, and builds run there: they're fast and resume in seconds).
+QEMU machines are for testing (plain period hardware, emulated sound cards
+and sound recording). Nothing is installed on the host.
+
+VirtualBox runs with its own settings folder inside the data folder, so the
+lab's machines never appear in, or change, your own VirtualBox setup.
+
+## Requirements
+
+- QEMU (tested with 11.2): set `AILAB_QEMU` to its folder, or put it on the
+  `PATH`. QEMU runs with
+  TCG only: no Hyper-V/WHPX.
+- VirtualBox (tested with 7.2.24), for VirtualBox machines; `AILAB_VBOX` sets
+  its folder. It uses VT-x directly (no Hyper-V).
+- Python 3.8 or later (standard library only).
+- To build `labagent`: Visual C++ (x86).
+- `AILAB_HOME`: the data folder. Required; `labctl init` creates its
+  subfolders. For example `setx AILAB_HOME D:\Lab` (then open a new prompt).
+
+## labctl
+
+```
+labctl init                         create the data folders, copy the guest tools to the share
+labctl profiles                     list the machine profiles
+labctl new NAME PROFILE [--engine vbox] [--disk-size SIZE] [--memory MB] [--encoding CODEPAGE]
+                                    create a machine and its disk
+labctl prepare NAME --key KEY       write unattended-setup files (setup\NAME, for the setup floppy)
+labctl prepare NAME --clean         remove them (they contain the key)
+labctl backup NAME                  compressed copy of a stopped machine's disk (backups\NAME.qcow2)
+labctl restore NAME [--from OTHER]  put the disk back from a backup
+labctl clone BACKUP NAME [--engine vbox]  new machine from a backup (QEMU: stores only the differences)
+labctl flatten NAME | delete NAME   make a clone standalone | delete a machine (not its backup)
+labctl script NAME FILE.bat [--timeout S]   copy a batch file into the guest and run it
+labctl list | status NAME
+labctl start NAME [--keep] [--cd ISO] [--floppy IMG] [--floppy-write] [--no-share]
+                  [--boot disk|cd|floppy] [--install] [--show] [--record WAV] [--ready]
+labctl savestate NAME [--timeout S] [--tries N] [--settle S]
+                                    VirtualBox: boot and save it running, for start --ready
+labctl wait NAME [--timeout S]      wait until labagent answers
+labctl ping NAME [--timeout S]      ask labagent once
+labctl run NAME "COMMAND" [--timeout S]   run through the guest's shell, show output, return its exit code
+                                    (no --timeout: no limit; commands up to 990 bytes, longer: script)
+labctl exec NAME "PROGRAM ARGS" [--timeout S]   the same without the shell (up to 4000 bytes)
+labctl launch NAME "PROGRAM"        start a program, don't wait (GUI programs)
+labctl put NAME LOCAL REMOTE | get NAME REMOTE [LOCAL]
+labctl putdir NAME LOCALDIR REMOTEDIR [--exclude PATTERN ...]   copy a folder tree in
+labctl view NAME [--vnc | --rdp]    watch the screen in a window (view only);
+                                    --vnc (QEMU) / --rdp (VirtualBox) open an interactive viewer
+labctl screen NAME [FILE.png]
+labctl click NAME X Y [left|right|double|move]   click at a screenshot position (labclick in the guest)
+labctl key NAME ctrl-alt-delete ret ...
+labctl type NAME "text\n"
+labctl record NAME start [FILE.wav] | stop
+labctl media NAME --cd ISO | --floppy IMG | --eject
+labctl stop NAME [--force] [--timeout S]
+```
+
+Machines start **throwaway**: changes go to a temporary overlay and are
+discarded when the machine stops, so every test begins from the same state.
+`--keep` writes to the disk, for installing systems and setting them up.
+
+On VirtualBox, throwaway sessions use a snapshot (`lab-clean`) that `stop`
+restores. `labctl savestate NAME` boots the machine, waits for labagent and
+saves the running machine as `lab-ready`; `start NAME --ready` resumes it in
+seconds and sets the guest's clock. Machines made before COM1 moved to a pipe
+are switched over when they start; their ready state needs `labctl savestate`
+again. A `--keep` session drops both snapshots,
+since the disk they describe changes. VirtualBox machines don't record sound
+(use a QEMU machine for that); a folder given to `--floppy` is made into a
+floppy image for the session.
+
+### Ports
+
+Everything the lab opens listens on 127.0.0.1 only: QEMU's control and serial
+ports and VNC, VirtualBox's RDP server. VirtualBox serves the guest's COM1 on
+a named pipe, and `serialbridge` (started with the machine) relays it to a
+127.0.0.1 port, because VirtualBox's own TCP mode listens on every network
+interface; see [docs/vm-issues.md](docs/vm-issues.md). The agent has no
+password, so nothing else should reach it.
+
+### Watching the screen
+
+`labctl view NAME` opens **labview** (also on a stopped machine: it picks
+the machine up whenever it starts, and turns its status bar red when it stops), a small window that shows the
+machine's screen and never sends it any input, so it can stay open while
+setups and tests run. VirtualBox machines are shown live over VirtualBox's
+RDP server (127.0.0.1, port 3400 plus the machine's slot, no password):
+labview hosts Windows' own Remote Desktop control (mstscax.dll, through
+ATL) with its window disabled, so no keys or clicks reach the guest. It asks
+for the guest's current screen size, because with Guest Additions the
+guest's screen follows the client's. Without RDP it falls back to a
+VirtualBox screenshot every second. `labctl view NAME --rdp` opens Remote
+Desktop Connection instead, which can send keys and clicks. Every QEMU machine has a VNC server on 127.0.0.1 (port 5900
+plus the machine's slot number); labview watches it live. Machines started
+before VNC was added get a screenshot every second instead. `labctl view
+NAME --vnc` opens an installed VNC viewer (RealVNC, TigerVNC or TightVNC)
+instead; that one can also send keys and clicks.
+
+The share is attached the same way: the guest can write to it, but the host
+folder never changes. To get files out, use `labctl get`.
+
+### Profiles
+
+| Profile | Systems | CPU | Memory | Disk | Video | Sound |
+|---|---|---|---|---|---|---|
+| `dos` | MS-DOS, Windows 3.x | 486 | 32 MB | 512 MB | VGA | SB16, AdLib |
+| `win9x` | Windows 95, 98, Me | Pentium | 128 MB | 2 GB | Cirrus | SB16, AdLib |
+| `nt3` | Windows NT 3.1, 3.5, 3.51 | 486 | 64 MB | 1 GB | Cirrus | SB16 |
+| `nt4` | Windows NT 4.0 | Pentium | 128 MB | 2 GB | Cirrus | SB16 |
+| `w2k` | Windows 2000 | 2 × Pentium III | 256 MB | 8 GB | Cirrus | SB16 |
+| `xp` | Windows XP, Server 2003 | Pentium III | 512 MB | 10 GB | Cirrus | AC97 |
+| `win7` | Windows Vista, 7 (32-bit) | Core Duo | 1 GB | 20 GB | VGA | AC97 |
+
+Every QEMU machine also has: an IDE disk, the share as a second IDE disk (left
+out while installing a system), a CD
+drive, COM1 (labagent) and no network. The sound cards are ones the systems
+have drivers for out of the box.
+
+Problems of particular systems in QEMU or VirtualBox, and how the profiles and
+setup files work around them, are in [docs/vm-issues.md](docs/vm-issues.md).
+
+## labagent
+
+Built without the C runtime, with ANSI Win32 functions only, so one file runs
+on Windows NT 3.1 and later and on Windows 95 and later.
+
+```
+labagent [COMn]            serve on the port (default COM1)
+labagent /install [COMn]   copy to the Windows directory, start with every logon
+labagent /uninstall
+```
+
+`/install` uses the `Run` key, or `win.ini`'s `run=` line on Windows NT 3.x.
+The guest has to log on automatically for the agent to start by itself.
+
+The protocol is described at the top of `agent/win32/labagent.c`.
+
+## Building and testing
+
+```
+agent\win32\build.cmd                  (x86 Visual C++ prompt) -> build\labagent.exe
+python -I tests\agent_pipe_test.py <full path of build\labagent.exe>
+```
+
+The test runs the agent on the host, serving a named pipe instead of a COM
+port, and checks every command.
+
+## Status
+
+- `labagent`: all commands pass the test on Windows 11, and it runs in the XP
+  guests. Known bug: `SHELL` accepts commands up to 1700 characters, but
+  builds the `%COMSPEC% /c ...` line with `wsprintfA`, which stops at 1024
+  characters, so longer commands are silently cut off. Keep shell commands
+  under about 1000 characters (`putdir` does) until the agent is fixed and
+  redeployed.
+  Also: one large `put` (an 8 MB file over serial) broke the connection for
+  good (the agent stopped answering; `stop --force` was the way out). Pieces of
+  1 MB, each in its own `put`, worked; join them in the guest with `copy /b`.
+  Until `put` splits large files itself, send them that way.
+- labagent's latest build (refused payloads skipped, larger line and path
+  buffers) is in all three guests and the share, deployed 2026-12-27. To
+  update a running guest's agent: `put` the new exe next to the old one as
+  `labagent.new`, `launch` a batch that retries `copy /y labagent.new
+  labagent.exe` until it succeeds and then starts it, and send the agent
+  `QUIT` (the copy succeeds once the old agent has exited; Windows 2000 has
+  no `taskkill`).
+- Known limits: a SHELL command that times out ends only `cmd.exe`, not the
+  program it started (which then keeps the agent's temporary output file in
+  the guest's TEMP). Commands and guest paths use one code page per machine
+  (`new --encoding`, the OEM code page by default), while Windows reads
+  commands and paths in the ANSI code page: keep them to ASCII.
+- Guest shell commands: `%errorlevel%` in a one-line `run` is read before the
+  line runs, so `& echo %errorlevel%` always shows the old value. Use
+  `& if errorlevel 1 (echo FAILED) else (echo ok)`. A program that pops up an
+  error box (for example running an x64 exe on 32-bit XP) blocks `run` until
+  the box is closed: take a screenshot, then `key NAME ret`.
+- `labctl`: start, stop, screenshots, keys, typing and recording work with an
+  empty machine (no system installed). Sound recording is unchecked until a
+  guest plays something.
+- labview: live VNC mode and screenshot mode both checked.
+- Windows XP (QEMU, `xp`): installed unattended, agent checked, sound working, backed up.
+- Windows 2000 Professional SP4 (QEMU, `w2k`, for testing): installed
+  unattended with 2 CPUs (see [docs/vm-issues.md](docs/vm-issues.md)), agent
+  checked, backed up. Display left at setup's default. Sound not
+  checked yet: QEMU's SB16 is an ISA card without Plug and Play, which Windows
+  2000 may not find by itself.
+- Windows XP (VirtualBox, `xpvb`, for development): installed unattended
+  (about 6 minutes), Guest Additions 7.2.24 installed (1024x768, 32-bit
+  color; XP's own display check accepted with labclick), balloon tips off,
+  ready state saved, backed up. Some boots freeze early: see
+  [docs/vm-issues.md](docs/vm-issues.md).
+- `xpvb` toolchain: Visual C++ 2008 SP1 compilers (15.00.30729.01; x86, and
+  x64 cross) in `C:\VC9`, with the Windows SDK 7.0 (headers, libraries,
+  `rc`, `mt`) in `C:\Program Files\Microsoft SDKs\Windows\v7.0`. Set up a
+  prompt with `call C:\VC9\vc9env.bat` (x86) or `call C:\VC9\vc9env.bat
+  x64`. x86 programs it builds run on Windows 2000 and later. Installed from
+  the SDK 7.0 DVD (`GRMSDK_EN_DVD.iso`) without its setup program, which
+  needs .NET: the SDK's MSIs (`WinSDK`, `WinSDKBuild`, `WinSDKWin32Tools`)
+  with `msiexec /i ... /qn`, the compilers (`vc_stdx86`, `vc_stdamd64`)
+  unpacked with `msiexec /a ... TARGETDIR=C:\VC9` (their normal install fails
+  without .NET 2.0 and rolls back). The tools need the VC 2008 runtime, which
+  is not installed in the system: each tool folder (`VC\bin`,
+  `VC\bin\x86_amd64`, `Common7\IDE`) has a private `Microsoft.VC90.CRT`
+  folder with the DLLs and a plain manifest (XP rejects the system-store
+  manifest's `asmv2:hash` elements in a private assembly). No IDE, no
+  `vcbuild`, no .NET; the unpacked package's unused extras (64-bit-hosted
+  and IA-64 tools, runtime copies, MSI copies) were deleted. Don't `find` in big MSI logs in a guest:
+  XP's `find` crashes on them and its error box blocks the agent.
+
+## Files
+
+| File | |
+|---|---|
+| `labctl.cmd`, `labctl/labctl.py` | The host tool. |
+| `labctl/vbox.py` | The VirtualBox engine (VBoxManage, snapshots, keys, floppy images). |
+| `labctl/serialbridge.py` | Relays a VirtualBox machine's COM1 (a named pipe) to labctl on 127.0.0.1, for the whole run. |
+| `labctl/labview.py` | The screen viewer (tkinter). |
+| `labctl/rdpview.py` | labview's view-only RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
+| `agent/win32/labclick.c` | Guest tool: moves the mouse and clicks (`labctl click`), for dialogs the keyboard can't reach. XP setup puts it in the Windows folder. |
+| `agent/win32/labdrv.c` | Guest tool: installs a driver (.inf) for a device without the wizard (Windows 2000 and later). |
+| `setup/xp/` | Unattended setup of Windows XP: answer file and first-logon script. |
+| `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script and its registry settings. |
+| `docs/vm-issues.md` | Problems of particular systems in QEMU and VirtualBox, and their workarounds. |
+| `agent/win32/labagent.c`, `build.cmd` | The guest agent. |
+| `tools/setpever.c` | Marks built files as needing Windows NT 3.10 (as in ECWToolkit). |
+| `tests/agent_pipe_test.py` | Tests the agent on the host. |
