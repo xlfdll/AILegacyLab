@@ -55,6 +55,14 @@ for. LabViewer therefore leaves the sound out of RDP: the machine plays on the
 host (`--audio-driver was`), and LabViewer's button switches that on and off
 (`controlvm NAME audioout on|off`). Measured that way: 440.00 Hz, no gaps.
 
+### VirtualBox: a ready state can be saved damaged
+
+Seen once on `xpvb`: after `start --ready`, programs failed at random (Visual
+C++ "INTERNAL COMPILER ERROR") and Windows crashed (stop 0x0A), in both of two
+sessions. The same work after a normal start was fine. The cause isn't known;
+`labctl savestate xpvb` again cured it (6 of 6 builds in two sessions). If a
+machine misbehaves after `--ready`, try a normal start before looking further.
+
 ### QEMU to VirtualBox
 
 XP installed under QEMU doesn't boot in VirtualBox (it stops after its
