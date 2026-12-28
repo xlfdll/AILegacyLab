@@ -32,6 +32,7 @@ interrupt. No profile uses it.
 - What to do: compare bit-exact output only from a VirtualBox machine (real
   CPU) or the host. In QEMU, check that output is plausible, not identical.
   Integer-only code (XDMIDI's FM synth) was identical everywhere.
+  So was SSE2 code: the x64 build's ECW render on `xp64` matches the host's.
 
 ### VirtualBox: the serial port (labagent's connection)
 
@@ -152,6 +153,20 @@ Other things found on the way:
 | System | Card | Driver | Notes |
 |---|---|---|---|
 | Windows XP | AC97 | XP's own (`wdma_int.inf`, `ac97intc.sys`) | Works. Realtek's AC'97 driver 5.10 (6300) crashes on QEMU's codec (bug check 0x1000007E in ALCXWDM.SYS): don't install it. XP doesn't detect `sb16`; with `es1370`, XP's driver installs but the card never gets an interrupt. |
+
+### Windows XP x64: what differs from 32-bit XP
+
+- QEMU needs its x86_64 program and a 64-bit CPU (the `xp64` profile:
+  `Opteron_G1`). The same answer file and first-logon script work. Setup took
+  about 20 minutes under TCG, with 1 CPU and no workarounds.
+- Its disc has no Cirrus display driver, so the profile uses QEMU's standard
+  VGA; Windows' own VGA driver runs it at 1024x768 in 32-bit color. AC97
+  sound works with Windows' own driver, installed by setup.
+- labagent is a 32-bit program there, so `labctl run` gives a 32-bit
+  `cmd.exe`: `C:\WINDOWS\system32` shows the 32-bit files (`SysWOW64`),
+  `reg` shows the 32-bit view of the registry, and `PROCESSOR_ARCHITECTURE`
+  is `x86` (`PROCESSOR_ARCHITEW6432` is `AMD64`). 64-bit programs elsewhere
+  on the disk run normally.
 
 ### VirtualBox: boot freezes
 

@@ -146,6 +146,11 @@ folder never changes. To get files out, use `labctl get`.
 
 ### Profiles
 
+A profile is the hardware a machine is created with (`labctl new NAME
+PROFILE`); the machine is the VM itself, with its own name and disk. Several
+machines can share a profile: `xp` (QEMU) and `xpvb` (VirtualBox) are both made
+from the `xp` profile.
+
 | Profile | Systems | CPU | Memory | Disk | Video | Sound |
 |---|---|---|---|---|---|---|
 | `dos` | MS-DOS, Windows 3.x | 486 | 32 MB | 512 MB | VGA | SB16, AdLib |
@@ -201,7 +206,7 @@ port, and checks every command.
   guest with `copy /b`: one 8 MB file sent whole once broke the connection
   for good (the agent stopped answering; `stop --force` was the way out).
 - labagent's latest build (whole shell commands, timeouts end everything a
-  command started) is in `xp`, `w2k` and `xpvb`, deployed 2026-12-28. To
+  command started) is in `xp`, `w2k`, `xpvb` and `xp64`, deployed 2026-12-28. To
   update a running guest's agent: `put` the new exe next to the old one as
   `labagent.new`, `launch` a batch that retries `copy /y labagent.new
   labagent.exe` until it succeeds and then starts it, and send the agent
@@ -221,6 +226,10 @@ port, and checks every command.
   recording checked on `xp` and `w2k`).
 - labview: live VNC mode and screenshot mode both checked.
 - Windows XP (QEMU, `xp`): installed unattended, agent checked, sound working, backed up.
+- Windows XP Professional x64 SP2 (QEMU, `xp64`, for testing 64-bit
+  programs): installed unattended (about 20 minutes), agent checked, 1024x768,
+  AC97 sound, backed up. `labctl run` commands are 32-bit there: see
+  [docs/vm-issues.md](docs/vm-issues.md).
 - Windows 2000 Professional SP4 (QEMU, `w2k`, for testing): installed
   unattended with 2 CPUs (see [docs/vm-issues.md](docs/vm-issues.md)), agent
   checked, backed up. Automatic logon fixed to survive reboots (2026-12-27).
