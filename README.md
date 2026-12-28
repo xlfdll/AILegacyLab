@@ -42,10 +42,17 @@ lab's machines never appear in, or change, your own VirtualBox setup.
   TCG only: no Hyper-V/WHPX.
 - VirtualBox (tested with 7.2.24), for VirtualBox machines; `AILAB_VBOX` sets
   its folder. It uses VT-x directly (no Hyper-V).
-- Python 3.8 or later (standard library only).
+- Python 3.8 or later (standard library only). `labctl.cmd` uses the virtual
+  environment in the data folder's `venv` folder if there is one (made with
+  `uv venv %AILAB_HOME%\venv`), otherwise the `python` on the `PATH`.
+  Background scripts (labview, serialbridge) run with `pythonw`, without a
+  console window.
 - To build `labagent`: Visual C++ (x86).
 - `AILAB_HOME`: the data folder. Required; `labctl init` creates its
   subfolders.
+- `AILAB_NAME_PREFIX` and `AILAB_WORKGROUP` (optional): new guests are named
+  with this prefix and the machine's name, in this workgroup (defaults:
+  `LAB-` and `WORKGROUP`).
 
 Put these settings in a file named `.env` in the project folder (copy
 `.env.example`; git ignores `.env`). Environment variables with the same names
@@ -116,7 +123,7 @@ password, so nothing else should reach it.
 ### Watching the screen
 
 `labctl view NAME` opens **labview** (also on a stopped machine: it picks
-the machine up whenever it starts, and turns its status bar red when it stops), a small window that shows the
+the machine up whenever it starts, and turns its status bar red and grays the picture out when it stops), a small window that shows the
 machine's screen and never sends it any input, so it can stay open while
 setups and tests run.
 
@@ -127,6 +134,10 @@ and the + button lists the rest. Ctrl+Tab and Ctrl+Shift+Tab switch tabs;
 Ctrl+W, a tab's x or a middle click closes one. Only the tab in front is
 refreshed. Later `labctl view` commands reach the open window through a
 127.0.0.1 port, noted in `run\labview.port`.
+
+The speaker button (or Ctrl+M) plays the sound of the machine in front; it is
+off at first, and green while on. The sound comes over VNC, so it works for
+QEMU machines, not for VirtualBox ones.
 
 VirtualBox machines are shown live over VirtualBox's
 RDP server (127.0.0.1, port 3400 plus the machine's slot, no password):
@@ -156,7 +167,7 @@ from the `xp` profile.
 | `dos` | MS-DOS, Windows 3.x | 486 | 32 MB | 512 MB | VGA | SB16, AdLib |
 | `win9x` | Windows 95, 98, Me | Pentium | 128 MB | 2 GB | Cirrus | SB16, AdLib |
 | `nt3` | Windows NT 3.1, 3.5, 3.51 | 486 | 64 MB | 1 GB | Cirrus | SB16 |
-| `nt4` | Windows NT 4.0 | Pentium | 128 MB | 2 GB | Cirrus | SB16 |
+| `nt4` | Windows NT 4.0 | Pentium | 128 MB | 2 GB | Cirrus | SB16 (IRQ 7) |
 | `w2k` | Windows 2000 | 2 × Pentium III | 256 MB | 8 GB | Cirrus | SB16 |
 | `xp` | Windows XP, Server 2003 | Pentium III | 512 MB | 10 GB | Cirrus | AC97 |
 | `xp64` | Windows XP x64, Server 2003 x64 | Opteron (64-bit) | 512 MB | 10 GB | VGA | AC97 |
@@ -205,8 +216,10 @@ port, and checks every command.
 - `put` and `putdir` send files over 1 MB in 1 MB pieces and join them in the
   guest with `copy /b`: one 8 MB file sent whole once broke the connection
   for good (the agent stopped answering; `stop --force` was the way out).
-- labagent's latest build (whole shell commands, timeouts end everything a
-  command started) is in `xp`, `w2k`, `xpvb` and `xp64`, deployed 2026-12-28. To
+- labagent shows a tray icon (Windows 95 and NT 4.0 and later): green when
+  idle, amber while a command runs, with the command in its tooltip.
+- labagent's latest build (tray icon) is in all six machines, deployed
+  2026-12-28. To
   update a running guest's agent: `put` the new exe next to the old one as
   `labagent.new`, `launch` a batch that retries `copy /y labagent.new
   labagent.exe` until it succeeds and then starts it, and send the agent
@@ -225,6 +238,21 @@ port, and checks every command.
 - `labctl`: start, stop, screenshots, keys, typing and recording work (sound
   recording checked on `xp` and `w2k`).
 - labview: live VNC mode and screenshot mode both checked.
+- Windows NT 4.0 Workstation SP6a (QEMU, `nt4`, for testing): installed by
+  hand (about 10 minutes of setup; see [docs/vm-issues.md](docs/vm-issues.md)),
+  SP6a with high encryption and the Security Rollup Package (Q299444), agent
+  checked, automatic logon, 800x600 in 16-bit color, SB16 sound (test tone
+  recorded clean), backed up.
+- Windows NT 4.0 Workstation SP6a (VirtualBox, `nt4vb`, for development): a
+  clone of `nt4`, with 800x600 in 16 colors (VirtualBox has no display driver
+  for it here), no sound, Internet Explorer 4.01 SP1 (Visual C++ 6.0 requires
+  it), ready state saved, backed up.
+- `nt4vb` toolchain: Visual C++ 6.0 Professional with Visual Studio 6.0 SP6
+  (compiler 12.00.8804, x86), in `C:\Program Files\Microsoft Visual Studio`.
+  Set up a prompt with `call "C:\Program Files\Microsoft Visual
+  Studio\VC98\Bin\VCVARS32.BAT"`. Checked with an STL console program and an
+  MFC program. No MSDN Library, no Processor Pack (SP6 removes it; it
+  officially needs SP5).
 - Windows XP (QEMU, `xp`): installed unattended, agent checked, sound working, backed up.
 - Windows XP Professional x64 SP2 (QEMU, `xp64`, for testing 64-bit
   programs): installed unattended (about 20 minutes), agent checked, 1024x768,
@@ -268,11 +296,13 @@ port, and checks every command.
 | `labctl/vbox.py` | The VirtualBox engine (VBoxManage, snapshots, keys, floppy images). |
 | `labctl/serialbridge.py` | Relays a VirtualBox machine's COM1 (a named pipe) to labctl on 127.0.0.1, for the whole run. |
 | `labctl/labview.py` | The screen viewer (tkinter). |
+| `labctl/hostsound.py` | Plays a machine's sound on the host for labview (waveOut, ctypes). |
 | `labctl/rdpview.py` | labview's view-only RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
 | `agent/win32/labclick.c` | Guest tool: moves the mouse and clicks (`labctl click`), for dialogs the keyboard can't reach. XP setup puts it in the Windows folder. |
 | `agent/win32/labdrv.c` | Guest tool: installs a driver (.inf) for a device without the wizard (Windows 2000 and later). |
-| `agent/win32/labset.c` | Guest tool: sets the display mode (`labset display 1024 768 16`) and the sound volume (`labset volume 100`) without dialogs. Run it with `labctl run`. |
+| `agent/win32/labset.c` | Guest tool: sets the display mode (`labset display 1024 768 16`), the sound volume (`labset volume 100`), the computer name (`labset name NAME`, which keeps automatic logon working) and the workgroup (`labset workgroup NAME`) without dialogs; `labset info` shows the last two. Run it with `labctl run`. |
 | `setup/xp/` | Unattended setup of Windows XP, 32-bit and x64: answer file and first-logon script. |
+| `setup/nt4/` | Windows NT 4.0: first-logon script and registry settings (setup itself is done by hand). |
 | `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script, its registry settings, and `labautologon.reg` (imported at every logon). |
 | `docs/vm-issues.md` | Problems of particular systems in QEMU and VirtualBox, and their workarounds. |
 | `agent/win32/labagent.c`, `build.cmd` | The guest agent. |

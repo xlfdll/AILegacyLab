@@ -10,11 +10,27 @@ Used for VirtualBox machines, whose built-in remote display speaks RDP.
 """
 
 import ctypes
+import struct
 from ctypes import wintypes
 
 _ole32 = ctypes.WinDLL("ole32")
 _oleaut32 = ctypes.WinDLL("oleaut32")
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
+_gdi32 = ctypes.WinDLL("gdi32")
+_user32.GetDC.restype = wintypes.HDC
+_user32.GetDC.argtypes = [wintypes.HWND]
+_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+_gdi32.CreateCompatibleDC.restype = wintypes.HDC
+_gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi32.SelectObject.restype = wintypes.HGDIOBJ
+_gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                             ctypes.c_char_p, wintypes.UINT]
+_gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi32.DeleteDC.argtypes = [wintypes.HDC]
 _atl = None
 
 HRESULT = ctypes.c_long
@@ -186,6 +202,27 @@ class RdpView:
             return self.rdp.get("Connected")
         except OSError:
             return 0
+
+    def grab(self):
+        """The picture now, as (width, height, BGRX bytes), or None."""
+        hwnd, r = wintypes.HWND(self.hwnd), wintypes.RECT()
+        _user32.GetClientRect(hwnd, ctypes.byref(r))
+        w, h = r.right, r.bottom
+        if w <= 0 or h <= 0:
+            return None
+        screen = _user32.GetDC(None)
+        dc = _gdi32.CreateCompatibleDC(screen)
+        bmp = _gdi32.CreateCompatibleBitmap(screen, w, h)
+        old = _gdi32.SelectObject(dc, bmp)
+        data = ctypes.create_string_buffer(w * h * 4)
+        ok = _user32.PrintWindow(hwnd, dc, 2)               # 2: PW_RENDERFULLCONTENT, also when covered
+        _gdi32.SelectObject(dc, old)
+        info = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        ok = ok and _gdi32.GetDIBits(dc, bmp, 0, h, data, info, 0) == h
+        _gdi32.DeleteObject(bmp)
+        _gdi32.DeleteDC(dc)
+        _user32.ReleaseDC(None, screen)
+        return (w, h, data.raw) if ok else None
 
     def resize(self, width, height):
         _user32.MoveWindow(wintypes.HWND(self.hwnd), 0, 0, width, height, True)

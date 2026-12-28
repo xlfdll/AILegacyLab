@@ -29,10 +29,14 @@
  *   GET <path>                 read a file -> DATA <n>\n<bytes> | ERR <text>
  *   SHUTDOWN [reboot]          shut Windows down -> OK
  *   QUIT                       stop the agent -> OK
+ *
+ * While it serves, a tray icon (Windows 95 and NT 4.0 and later) shows its
+ * state: green when idle, amber while a command runs, named in the tooltip.
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 
 #define BANNER "labagent - Run Commands for the AI Legacy Lab Inside a Guest\r\n" \
                "Version 1.0\r\n" \
@@ -194,6 +198,128 @@ static char *read_payload(DWORD n)
     if (!port_read(p, n)) { HeapFree(GetProcessHeap(), 0, p); return NULL; }
     p[n] = 0;
     return p;
+}
+
+/* ---- the tray icon ------------------------------------------------------------- */
+
+/* The icon has its own thread and window: a busy or stuck Explorer holds up
+ * that thread only, never the serial port. */
+#define WM_TRAY_STATE (WM_APP + 1)      /* wParam: 1 busy, 0 idle, 2 remove and quit */
+
+typedef BOOL (WINAPI *notifyicon_fn)(DWORD, NOTIFYICONDATAA *);
+static notifyicon_fn g_notify;
+static HWND  g_tray;
+static HICON g_icons[2];                /* idle, busy */
+static int   g_tray_busy, g_tray_shown;
+static UINT  g_taskbar_created;
+static char  g_tip[64];                 /* the running command */
+
+/* A 16x16 monitor; '#' is the screen, in the state's color. */
+static const char *const g_art[16] = {
+    "................", "................", ".kkkkkkkkkkkkkk.", ".kggggggggggggk.",
+    ".kg##########gk.", ".kg##########gk.", ".kg##########gk.", ".kg##########gk.",
+    ".kg##########gk.", ".kg##########gk.", ".kggggggggggggk.", ".kkkkkkkkkkkkkk.",
+    "......kggk......", "....kkkkkkkk....", "................", "................" };
+
+static HICON make_icon(DWORD color)
+{
+    /* An icon resource in memory: header, 16 colors, image, mask. */
+    struct { BITMAPINFOHEADER h; DWORD pal[16]; BYTE image[16][8]; BYTE mask[16][4]; } ico;
+    int x, y;
+    memset(&ico, 0, sizeof(ico));
+    ico.h.biSize = sizeof(ico.h);
+    ico.h.biWidth = 16;
+    ico.h.biHeight = 32;                /* image and mask */
+    ico.h.biPlanes = 1;
+    ico.h.biBitCount = 4;
+    ico.pal[2] = 0xC0C0C0;
+    ico.pal[3] = color;
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++) {
+            char c = g_art[15 - y][x];  /* bottom-up */
+            BYTE v = (BYTE)(c == 'g' ? 2 : c == '#' ? 3 : 0);
+            ico.image[y][x / 2] |= (BYTE)(x & 1 ? v : v << 4);
+            if (c == '.') ico.mask[y][x / 8] |= (BYTE)(0x80 >> (x & 7));
+        }
+    return CreateIconFromResource((BYTE *)&ico, sizeof(ico), TRUE, 0x00030000);
+}
+
+static void tray_update(DWORD what)
+{
+    NOTIFYICONDATAA d;
+    memset(&d, 0, sizeof(d));
+    d.cbSize = NOTIFYICONDATAA_V1_SIZE; /* the size Windows 95 and NT 4.0 know */
+    d.hWnd = g_tray;
+    d.uID = 1;
+    d.uFlags = NIF_ICON | NIF_TIP;
+    d.hIcon = g_icons[g_tray_busy];
+    lstrcpyA(d.szTip, "labagent: ");
+    lstrcpynA(d.szTip + 10, g_tray_busy ? g_tip : "ready", 64 - 10);
+    if (what == NIM_DELETE) { g_notify(NIM_DELETE, &d); return; }
+    if (g_tray_shown && g_notify(NIM_MODIFY, &d)) return;
+    g_tray_shown = g_notify(NIM_ADD, &d);
+    /* Early in a logon there is no taskbar yet: try again later. */
+    if (!g_tray_shown) SetTimer(g_tray, 1, 3000, NULL);
+}
+
+static LRESULT CALLBACK tray_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_TRAY_STATE) {
+        if (wp == 2) { tray_update(NIM_DELETE); PostQuitMessage(0); }
+        else { g_tray_busy = (int)wp; tray_update(NIM_MODIFY); }
+        return 0;
+    }
+    if (msg == WM_TIMER) { KillTimer(w, 1); tray_update(NIM_MODIFY); return 0; }
+    /* Explorer (re)started. */
+    if (g_taskbar_created && msg == g_taskbar_created) { g_tray_shown = 0; tray_update(NIM_ADD); return 0; }
+    return DefWindowProcA(w, msg, wp, lp);
+}
+
+static DWORD WINAPI tray_thread(void *ready)
+{
+    WNDCLASSA c;
+    MSG m;
+    memset(&c, 0, sizeof(c));
+    c.lpfnWndProc = tray_proc;
+    c.hInstance = GetModuleHandleA(NULL);
+    c.lpszClassName = "labagent";
+    RegisterClassA(&c);
+    g_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
+    g_icons[0] = make_icon(0x00C000);
+    g_icons[1] = make_icon(0xFFB000);
+    g_tray = CreateWindowA("labagent", "labagent", WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
+    SetEvent((HANDLE)ready);
+    if (!g_tray) return 1;
+    tray_update(NIM_ADD);
+    while (GetMessageA(&m, NULL, 0, 0) > 0) DispatchMessageA(&m);
+    return 0;
+}
+
+static HANDLE tray_start(void)
+{
+    HMODULE shell;
+    HANDLE ready, thread;
+    DWORD id;
+    if (g_old_nt || !(shell = LoadLibraryA("shell32.dll"))) return NULL;
+    if (!(g_notify = (notifyicon_fn)(void *)GetProcAddress(shell, "Shell_NotifyIconA"))) return NULL;
+    if (!(ready = CreateEventA(NULL, TRUE, FALSE, NULL))) return NULL;
+    thread = CreateThread(NULL, 0, tray_thread, ready, 0, &id);
+    if (thread) WaitForSingleObject(ready, 5000);
+    return thread;                      /* the event stays open: the thread may still set it */
+}
+
+/* The command that runs now, or NULL when it's done. */
+static void tray_state(const char *cmd)
+{
+    if (cmd) lstrcpynA(g_tip, cmd, sizeof(g_tip));
+    if (g_tray) PostMessageA(g_tray, WM_TRAY_STATE, cmd != NULL, 0);
+}
+
+static void tray_stop(HANDLE thread)
+{
+    if (!thread) return;
+    if (g_tray) PostMessageA(g_tray, WM_TRAY_STATE, 2, 0);
+    WaitForSingleObject(thread, 2000);
 }
 
 /* ---- commands ----------------------------------------------------------------- */
@@ -421,7 +547,9 @@ static void serve(void)
             timeout = to_num(num);
             len = to_num(rest);
             if (!len || len > 4000 || !(cmd = read_payload(len))) { skip_payload(len); send_line("ERR bad command"); continue; }
+            tray_state(cmd);
             cmd_run(timeout, cmd, word[0] == 'S');
+            tray_state(NULL);
             HeapFree(GetProcessHeap(), 0, cmd);
         } else if (!lstrcmpA(word, "START")) {
             DWORD len = to_num(rest);
@@ -500,6 +628,7 @@ static int install(const char *port, int remove)
 void __cdecl start(void)
 {
     char *cmd = GetCommandLineA(), arg1[32], arg2[32];
+    HANDLE tray;
     const char *rest;
     /* Skip the program name, quoted or not. */
     if (*cmd == '"') { cmd++; while (*cmd && *cmd != '"') cmd++; if (*cmd) cmd++; }
@@ -523,7 +652,9 @@ void __cdecl start(void)
         say("labagent: cannot open the serial port\r\n");
         ExitProcess(1);
     }
+    tray = tray_start();
     serve();
+    tray_stop(tray);
     CloseHandle(g_port);
     ExitProcess(0);
 }

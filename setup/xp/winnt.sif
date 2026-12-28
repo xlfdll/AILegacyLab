@@ -44,7 +44,7 @@ LanguageGroup=1
 Language=00000409
 
 [Identification]
-JoinWorkgroup=WORKGROUP
+JoinWorkgroup={WORKGROUP}
 
 [Networking]
 InstallDefaultComponents=Yes

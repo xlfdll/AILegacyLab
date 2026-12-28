@@ -1,18 +1,21 @@
 /*
  * labset - changes guest settings that otherwise take a dialog: the display
- * mode and the sound volume. Run it through labagent (which runs in the
+ * mode, the sound volume, the computer name and the workgroup. Run it through labagent (which runs in the
  * logged-on desktop). Built without the C runtime, like labagent.
  *
  *   labset display WIDTH HEIGHT [BITS]   set and save the display mode
  *   labset volume PERCENT                set the speaker (master), wave and
  *                                        synth volumes of every mixer
+ *   labset name NAME                     set the computer name (after a restart)
+ *   labset workgroup NAME                set the workgroup (after a restart)
+ *   labset info                          show both, as saved
  *
  * Exit code: 0 done, 1 failed, 2 usage.
  */
 #include <windows.h>
 #include <mmsystem.h>
 
-#define BANNER "labset - Change Display and Sound Settings Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
+#define BANNER "labset - Change Display, Sound and Name Settings Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
 
 static void out(const char *s)
 {
@@ -153,6 +156,179 @@ static int set_volume(int percent)
     return 0;
 }
 
+/* ---- computer name and workgroup (Windows NT family) ---- */
+
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
+typedef struct { ULONG Length; HANDLE Root; void *Name; ULONG Attributes; void *Sd, *Qos; } OBJATTR;
+typedef struct { USTR Name; PSID Sid; } PRIMARY_DOMAIN;
+#define PRIMARY_DOMAIN_CLASS 3
+#define LSA_VIEW 0x00000001
+#define LSA_TRUST_ADMIN 0x00000008
+
+typedef LONG (WINAPI *LsaOpenFn)(void *, OBJATTR *, ACCESS_MASK, HANDLE *);
+typedef LONG (WINAPI *LsaQueryFn)(HANDLE, int, void **);
+typedef LONG (WINAPI *LsaSetFn)(HANDLE, int, void *);
+typedef LONG (WINAPI *LsaFreeFn)(void *);
+typedef LONG (WINAPI *LsaCloseFn)(HANDLE);
+
+static FARPROC advapi(const char *name)
+{
+    return GetProcAddress(GetModuleHandleA("advapi32.dll"), name);
+}
+
+static HANDLE open_lsa(ACCESS_MASK access)
+{
+    LsaOpenFn fn = (LsaOpenFn)advapi("LsaOpenPolicy");
+    OBJATTR oa;
+    HANDLE h = NULL;
+    zero(&oa, sizeof(oa));
+    oa.Length = sizeof(oa);
+    if (!fn || fn(NULL, &oa, access, &h) < 0)
+        return NULL;
+    return h;
+}
+
+/* Reads the workgroup (or domain) name; returns 0 on failure. *is_domain
+ * tells whether the machine is a member of a domain. */
+static int get_workgroup(char *name, int size, int *is_domain)
+{
+    LsaQueryFn query = (LsaQueryFn)advapi("LsaQueryInformationPolicy");
+    LsaFreeFn release = (LsaFreeFn)advapi("LsaFreeMemory");
+    LsaCloseFn done = (LsaCloseFn)advapi("LsaClose");
+    PRIMARY_DOMAIN *d = NULL;
+    HANDLE h = open_lsa(LSA_VIEW);
+    int n = 0;
+    if (!h)
+        return 0;
+    if (query(h, PRIMARY_DOMAIN_CLASS, (void **)&d) >= 0 && d) {
+        if (d->Name.Length)
+            n = WideCharToMultiByte(CP_ACP, 0, d->Name.Buffer, d->Name.Length / 2, name, size - 1, NULL, NULL);
+        name[n] = 0;
+        *is_domain = d->Sid != NULL;
+        release(d);
+        n = 1;
+    }
+    done(h);
+    return n;
+}
+
+static int set_workgroup(const char *name)
+{
+    LsaSetFn set = (LsaSetFn)advapi("LsaSetInformationPolicy");
+    LsaCloseFn done = (LsaCloseFn)advapi("LsaClose");
+    PRIMARY_DOMAIN d;
+    WCHAR w[32];
+    char old[64], msg[96];
+    int n, member = 0;
+    LONG r;
+    HANDLE h;
+    if (get_workgroup(old, sizeof(old), &member) && member) {
+        out("labset: this machine is in a domain; not changed\r\n");
+        return 1;
+    }
+    h = open_lsa(LSA_VIEW | LSA_TRUST_ADMIN);
+    if (!h || !set) {
+        out("labset: can't open the security policy\r\n");
+        return 1;
+    }
+    n = MultiByteToWideChar(CP_ACP, 0, name, -1, w, 32);
+    d.Name.Buffer = w;
+    d.Name.Length = (USHORT)((n - 1) * 2);
+    d.Name.MaximumLength = (USHORT)(n * 2);
+    d.Sid = NULL;                                   /* no domain SID: a workgroup */
+    r = set(h, PRIMARY_DOMAIN_CLASS, &d);
+    done(h);
+    if (r < 0) {
+        wsprintfA(msg, "labset: the workgroup was refused (0x%08lX)\r\n", r);
+        out(msg);
+        return 1;
+    }
+    return 0;
+}
+
+/* Automatic logon names the computer as the logon domain: keep it matching. */
+static void rename_logon_domain(HKEY key, const char *value, const char *old, const char *name)
+{
+    char data[64];
+    DWORD type, size = sizeof(data) - 1;
+    zero(data, sizeof(data));
+    if (RegQueryValueExA(key, value, NULL, &type, (BYTE *)data, &size) == ERROR_SUCCESS && type == REG_SZ &&
+        !lstrcmpiA(data, old))
+        RegSetValueExA(key, value, 0, REG_SZ, (const BYTE *)name, (DWORD)lstrlenA(name) + 1);
+}
+
+/* The name saved for the next start (GetComputerName gives the current one). */
+static int saved_name(char *name, DWORD size)
+{
+    HKEY key;
+    DWORD type;
+    LONG r;
+    zero(name, (int)size);
+    size--;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", 0,
+                      KEY_READ, &key) != ERROR_SUCCESS)
+        return 0;
+    r = RegQueryValueExA(key, "ComputerName", NULL, &type, (BYTE *)name, &size);
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS;
+}
+
+static int set_name(const char *name)
+{
+    typedef BOOL (WINAPI *SetNameExFn)(int, LPCSTR);
+    static const char winlogon[] = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    static const char tcpip[] = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+    SetNameExFn set_ex = (SetNameExFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetComputerNameExA");
+    char old[64], msg[96];
+    HKEY key;
+    BOOL ok;
+    if (!saved_name(old, sizeof(old)))
+        old[0] = 0;
+    ok = set_ex ? set_ex(5 /* ComputerNamePhysicalDnsHostname */, name) : SetComputerNameA(name);
+    if (!ok) {
+        wsprintfA(msg, "labset: the name was refused (error %lu)\r\n", GetLastError());
+        out(msg);
+        return 1;
+    }
+    if (!set_ex && RegOpenKeyExA(HKEY_LOCAL_MACHINE, tcpip, 0, KEY_ALL_ACCESS, &key) == ERROR_SUCCESS) {
+        RegSetValueExA(key, "Hostname", 0, REG_SZ, (const BYTE *)name, (DWORD)lstrlenA(name) + 1);
+        RegCloseKey(key);
+    }
+    /* 0x100 (KEY_WOW64_64KEY): on 64-bit Windows, the real key, not the 32-bit programs' copy */
+    if (old[0] && (RegOpenKeyExA(HKEY_LOCAL_MACHINE, winlogon, 0, KEY_READ | KEY_WRITE | 0x100, &key) == ERROR_SUCCESS ||
+                   RegOpenKeyExA(HKEY_LOCAL_MACHINE, winlogon, 0, KEY_READ | KEY_WRITE, &key) == ERROR_SUCCESS)) {
+        rename_logon_domain(key, "DefaultDomainName", old, name);
+        rename_logon_domain(key, "AltDefaultDomainName", old, name);
+        RegCloseKey(key);
+    }
+    return 0;
+}
+
+static int show_info(void)
+{
+    char name[64], group[64], msg[192];
+    int member = 0;
+    if (!saved_name(name, sizeof(name)))
+        lstrcpyA(name, "?");
+    if (!get_workgroup(group, sizeof(group), &member))
+        lstrcpyA(group, "?");
+    wsprintfA(msg, "Computer name: %s\r\n%s: %s\r\n", name, member ? "Domain" : "Workgroup", group);
+    out(msg);
+    return 0;
+}
+
+/* Letters, digits and hyphens, 1 to 15 characters. */
+static int valid_name(const char *s)
+{
+    int n = lstrlenA(s);
+    if (n < 1 || n > 15)
+        return 0;
+    for (; *s; s++)
+        if (!(*s >= 'A' && *s <= 'Z') && !(*s >= 'a' && *s <= 'z') && !(*s >= '0' && *s <= '9') && *s != '-')
+            return 0;
+    return 1;
+}
+
 static int run(void)
 {
     char word[64];
@@ -179,9 +355,21 @@ static int run(void)
             goto usage;
         return set_volume(a);
     }
+    if (!lstrcmpiA(word, "name") || !lstrcmpiA(word, "workgroup")) {
+        a = !lstrcmpiA(word, "name");
+        next_word(p, word, sizeof(word));
+        if (!valid_name(word))
+            goto usage;
+        CharUpperA(word);
+        return a ? set_name(word) : set_workgroup(word);
+    }
+    if (!lstrcmpiA(word, "info"))
+        return show_info();
 
 usage:
-    out(BANNER "\r\nUsage: labset display WIDTH HEIGHT [BITS]\r\n       labset volume PERCENT\r\n");
+    out(BANNER "\r\nUsage: labset display WIDTH HEIGHT [BITS]\r\n       labset volume PERCENT\r\n"
+        "       labset name NAME\r\n       labset workgroup NAME\r\n       labset info\r\n"
+        "NAME: letters, digits and hyphens, at most 15. Restart to apply it.\r\n");
     return 2;
 }
 

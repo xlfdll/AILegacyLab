@@ -7,6 +7,9 @@ that window (--new-window opens another one). Only the tab in front is
 refreshed; the others wait. Ctrl+Tab and Ctrl+Shift+Tab switch tabs, Ctrl+W
 closes one.
 
+The speaker button (or Ctrl+M) plays the sound of the machine in front; it is
+off at first. QEMU machines only (their sound comes over VNC).
+
 It watches live over VNC when the machine has it (machines started by
 labctl after VNC was added), and otherwise refreshes a screenshot taken
 through QEMU's control connection. It is view-only: it never sends keys or
@@ -31,6 +34,11 @@ try:
 except (ImportError, OSError):
     rdpview = None
 
+try:
+    import hostsound  # noqa: E402
+except (ImportError, OSError, AttributeError):
+    hostsound = None
+
 labctl.WATCH_ONLY = True
 
 BANNER = ("labview - Watch the Screens of AI Legacy Lab Machines\n"
@@ -52,10 +60,38 @@ class Frame:
         self.rdp = None                # VirtualBox: (port, width, height) of a live RDP view
         self.visible = threading.Event()    # set while the machine's tab is in front
         self.sock = None               # VNC connection, to end the reader when the tab closes
+        self.send_lock = threading.Lock()   # the window (sound on/off) and the reader both send
+        self.has_sound = False         # the machine's VNC server offers its sound
+        self.sound_on = False          # the window wants it played
+        self.player = None
+
+    def send(self, data):
+        with self.send_lock:
+            if self.sock:
+                self.sock.sendall(data)
+
+    def set_sound(self, on):
+        """Turns the machine's sound on or off (also before it's connected)."""
+        if on == self.sound_on:
+            return
+        self.sound_on = on
+        if self.has_sound:
+            try:
+                self.send(sound_request(on))
+            except OSError:
+                pass                   # disconnected: the reader notices
+        if not on:
+            self.stop_player()
+
+    def stop_player(self):
+        player, self.player = self.player, None
+        if player:
+            player.close()
 
     def close(self):
         self.done = True
         self.visible.set()
+        self.stop_player()
         if self.sock:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -72,6 +108,33 @@ class Frame:
 
 
 # ---- VNC (RFB 3.8, view-only) ------------------------------------------------
+
+# QEMU's sound messages: client and server message 255, submessage 1.
+ENC_SOUND = -259
+
+
+def sound_request(on):
+    return struct.pack(">BBH", 255, 1, 0 if on else 1)
+
+
+def sound_message(sock, frame):
+    sub, op = struct.unpack(">BH", recv_exact(sock, 3))
+    if sub != 1:
+        raise ConnectionError(f"unexpected QEMU message {sub}")
+    if op == 1:                                             # the machine starts playing
+        if frame.sound_on and not frame.player:
+            try:
+                frame.player = hostsound.Player()
+            except OSError:
+                pass                                        # no sound device here
+    elif op == 0:                                           # it stopped: what's queued plays out
+        pass
+    elif op == 2:
+        data = recv_exact(sock, struct.unpack(">I", recv_exact(sock, 4))[0])
+        player = frame.player
+        if player and frame.sound_on:
+            player.play(data)
+
 
 def recv_exact(sock, n):
     data = bytearray()
@@ -90,6 +153,8 @@ def vnc_reader(name, port, frame):
             vnc_session(name, sock, frame)
         finally:
             frame.sock = None
+            frame.has_sound = False
+            frame.stop_player()
 
 
 def vnc_session(name, sock, frame):
@@ -109,7 +174,9 @@ def vnc_session(name, sock, frame):
     recv_exact(sock, struct.unpack(">I", recv_exact(sock, 4))[0])
     # 32-bit little-endian true color: bytes arrive as B G R X.
     sock.sendall(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-    sock.sendall(struct.pack(">BxHii", 2, 2, 0, -223))      # raw, and screen size changes
+    # Raw, screen size changes, and sound.
+    encodings = [0, -223] + ([ENC_SOUND] if hostsound else [])
+    sock.sendall(struct.pack(f">BxH{len(encodings)}i", 2, len(encodings), *encodings))
     with frame.lock:
         frame.width, frame.height = w, h
         frame.bgrx = bytearray(w * h * 4)
@@ -137,6 +204,12 @@ def vnc_session(name, sock, frame):
                         frame.width, frame.height = rw, rh
                         frame.bgrx = bytearray(rw * rh * 4)
                         frame.dirty = True
+                elif enc == ENC_SOUND:                      # the server can send the sound
+                    # 16-bit signed (3), stereo.
+                    frame.send(struct.pack(">BBHBBI", 255, 1, 2, 3, hostsound.CHANNELS, hostsound.RATE))
+                    frame.has_sound = True
+                    if frame.sound_on:
+                        frame.send(sound_request(True))
                 else:
                     raise ConnectionError(f"unexpected VNC encoding {enc}")
             # The server sends changes only when asked, so a hidden tab just
@@ -145,7 +218,7 @@ def vnc_session(name, sock, frame):
                 return
             with frame.lock:
                 w, h = frame.width, frame.height
-            sock.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, w, h))
+            frame.send(struct.pack(">BBHHHH", 3, 1, 0, 0, w, h))
         elif kind == 1:                                     # color map (not used at 32 bits)
             n = struct.unpack(">xHH", recv_exact(sock, 5))[1]
             recv_exact(sock, n * 6)
@@ -153,6 +226,8 @@ def vnc_session(name, sock, frame):
             pass
         elif kind == 3:                                     # clipboard text
             recv_exact(sock, struct.unpack(">3xI", recv_exact(sock, 7))[0])
+        elif kind == 255:
+            sound_message(sock, frame)
         else:
             raise ConnectionError(f"unexpected VNC message {kind}")
 
@@ -297,12 +372,21 @@ def machine_info(name):
 
 STOPPED = "the machine has stopped"
 DARK, STRIP, GRAY, WHITE, RED = "#202020", "#303030", "#a0a0a0", "#ffffff", "#a01c1c"
+MUTED, SPEAKER = "\U0001f507", "\U0001f50a"
 DOT_RUNNING, DOT_STOPPED, DOT_WAITING = "#4cc261", "#e05050", "#c0a040"
 
 
 def hover(widget, normal=GRAY):
     widget.bind("<Enter>", lambda e: widget.configure(foreground=WHITE))
     widget.bind("<Leave>", lambda e: widget.configure(foreground=normal))
+
+
+def bgrx_to_rgb(bgrx):
+    rgb = bytearray(len(bgrx) // 4 * 3)
+    rgb[0::3] = bgrx[2::4]
+    rgb[1::3] = bgrx[1::4]
+    rgb[2::3] = bgrx[0::4]
+    return bytes(rgb)
 
 
 class MachineView:
@@ -315,7 +399,9 @@ class MachineView:
         self.label = tk.Label(self.area, background=DARK, borderwidth=0)
         self.label.pack()
         self.photo = self.full = None
+        self.masked = False                             # the picture is grayed out: the machine stopped
         self.view = self.holder = self.key = None       # the live RDP picture
+        self.shot = None                                # its latest copy, shown when it stops
         self.retry, self.ticks = 0.0, 0
         threading.Thread(target=self.reader, daemon=True).start()
 
@@ -356,9 +442,11 @@ class MachineView:
     def show(self):
         self.area.pack()
         self.set_zoom()                                     # it may have changed while hidden
+        self.frame.set_sound(self.window.sound_on)
         self.frame.visible.set()
 
     def hide(self):
+        self.frame.set_sound(False)
         self.frame.visible.clear()
         self.area.pack_forget()
 
@@ -367,8 +455,20 @@ class MachineView:
         self.rdp_close()
         self.area.destroy()
 
+    def mask(self):
+        """Grays out the last picture of a stopped machine."""
+        w, h = self.full.width(), self.full.height()
+        ppm = self.full.data(format="ppm")
+        if isinstance(ppm, str):
+            ppm = ppm.encode("latin-1")
+        rgb = ppm[-w * h * 3:]
+        gray = bytes((r * 46 + g * 91 + b * 17 >> 8) + 64 for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3]))
+        self.draw(tk.PhotoImage(data=b"P5 %d %d 255\n" % (w, h) + gray, format="PPM"))
+        self.masked = True
+
     def draw(self, full):
         """Shows a full-size image at the current zoom (1x or 0.5x)."""
+        self.masked = self.masked and full is self.full     # a new picture, or the same one resized
         self.full = full
         self.photo = full.subsample(2, 2) if self.window.half else full
         self.label.configure(image=self.photo)
@@ -409,9 +509,27 @@ class MachineView:
             _, w, h = self.key
             self.view.close()
             self.holder.destroy()
-            self.draw(tk.PhotoImage(width=w, height=h))     # keep the window's size, blank
+            self.draw(self.last_picture(w, h))
             self.label.pack()
         self.view = self.holder = self.key = None
+
+    def keep_picture(self):
+        """Copies the live RDP picture: it is gone once the machine stops."""
+        shot = self.view.grab() if self.view.connected() == 1 else None
+        if shot and shot[2].count(shot[2][:4]) * 4 < len(shot[2]) * 0.999:      # not while it's blank
+            self.shot = shot
+
+    def last_picture(self, w, h):
+        """The copy as a w x h image, or a blank one to keep the window's size."""
+        shot, self.shot = self.shot, None
+        if shot:
+            sw, sh, bgrx = shot
+            image = tk.PhotoImage(data=b"P6 %d %d 255\n" % (sw, sh) + bgrx_to_rgb(bgrx), format="PPM")
+            if (sw, sh) == (w, h):
+                return image
+            if (sw, sh) == (w // 2, h // 2):                # taken at 0.5x
+                return image.zoom(2, 2)
+        return tk.PhotoImage(width=w, height=h)
 
     def refresh(self):
         """Brings the picture up to date (only called for the tab in front)."""
@@ -425,6 +543,8 @@ class MachineView:
         elif not want and self.view:
             self.rdp_close()
         self.ticks += 1
+        if self.view and self.ticks % 15 == 0:
+            self.keep_picture()
         if self.view and self.ticks % 15 == 0 and self.view.connected() == 0:
             self.rdp_close()                                # dropped: try again shortly
             self.retry = time.time() + 3
@@ -435,16 +555,14 @@ class MachineView:
             if dirty and not png and frame.width:
                 w, h, bgrx = frame.width, frame.height, bytes(frame.bgrx)
         if bgrx:
-            rgb = bytearray(w * h * 3)
-            rgb[0::3] = bgrx[2::4]
-            rgb[1::3] = bgrx[1::4]
-            rgb[2::3] = bgrx[0::4]
-            self.draw(tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + bytes(rgb), format="PPM"))
+            self.draw(tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + bgrx_to_rgb(bgrx), format="PPM"))
         elif png:
             try:
                 self.draw(tk.PhotoImage(file=png))
             except tk.TclError:
                 pass                                        # file being written: next time
+        if self.full is not None and not self.masked and self.status() == STOPPED:
+            self.mask()
 
 
 # ---- the window -------------------------------------------------------------------
@@ -453,6 +571,7 @@ class Window:
     def __init__(self, names, interval, half, requests):
         self.interval, self.half, self.requests = interval, half, requests
         self.views, self.tabs, self.current = [], {}, None
+        self.sound_on = False
         root = self.root = tk.Tk()
         root.configure(background=DARK)
         root.resizable(False, False)        # the window follows the guest's screen size
@@ -477,8 +596,15 @@ class Window:
                              font=("Segoe UI", 9, "bold"), cursor="hand2", padx=6)
         self.zoom.pack(side="right")
         self.zoom.bind("<Button-1>", self.toggle_zoom)
+        self.sound = tk.Label(self.bar, text=MUTED, background=DARK, foreground=GRAY, font=("Segoe UI Symbol", 14),
+                              cursor="hand2", padx=6)
+        self.sound.pack(side="right")
+        self.sound.bind("<Button-1>", self.toggle_sound)
         hover(self.info)
         hover(self.zoom)
+        self.sound.bind("<Enter>", lambda e: self.sound.configure(foreground=WHITE))
+        self.sound.bind("<Leave>", lambda e: self.color_sound())
+        root.bind("<Control-m>", self.toggle_sound)
         root.bind("<Control-Tab>", lambda e: self.step(1))
         root.bind("<Control-Shift-Tab>", lambda e: self.step(-1))
         root.bind("<Control-w>", lambda e: self.close_tab(self.current))
@@ -573,6 +699,15 @@ class Window:
         self.zoom.configure(text="0.5x" if self.half else "1x")
         self.current.set_zoom()
 
+    def color_sound(self):
+        self.sound.configure(foreground=DOT_RUNNING if self.sound_on else GRAY)
+
+    def toggle_sound(self, _event=None):
+        self.sound_on = not self.sound_on
+        self.sound.configure(text=SPEAKER if self.sound_on else MUTED)
+        self.color_sound()
+        self.current.frame.set_sound(self.sound_on)
+
     def to_front(self):
         self.root.deiconify()
         self.root.attributes("-topmost", True)              # Windows lets no background program take the focus
@@ -593,12 +728,13 @@ class Window:
             if dot.cget("foreground") != color:
                 dot.configure(foreground=color)
         text = self.current.status()
-        self.status.configure(text=f"  {text}  -  view only")
+        no_sound = "  -  no sound from this machine" if self.sound_on and text != STOPPED and not self.current.frame.has_sound else ""
+        self.status.configure(text=f"  {text}  -  view only{no_sound}")
         # A stopped machine turns the status bar red.
         stopped = text == STOPPED
         bg = RED if stopped else DARK
         if self.bar.cget("background") != bg:
-            for w in (self.bar, self.status, self.zoom, self.info):
+            for w in (self.bar, self.status, self.sound, self.zoom, self.info):
                 w.configure(background=bg)
             self.status.configure(foreground=WHITE if stopped else GRAY)
         self.root.after(66, self.refresh)                   # about 15 frames a second

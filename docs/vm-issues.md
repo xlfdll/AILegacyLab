@@ -50,7 +50,65 @@ interrupt. No profile uses it.
 ### QEMU to VirtualBox
 
 XP installed under QEMU doesn't boot in VirtualBox (it stops after its
-drivers load), so VirtualBox machines get their own install.
+drivers load), so VirtualBox machines get their own install. Windows NT 4.0
+can be cloned: see its section.
+
+## Windows NT 4.0
+
+### QEMU: installing
+
+Setup from the CD (Workstation with SP1) runs without problems on the `nt4`
+profile, on NTFS, with one CPU. It isn't unattended yet; the boot loader does
+read a `winnt.sif`, which hasn't been tried. Notes:
+
+- The CD boots without asking for a key, so setup would start over after its
+  first restart: with `--install`, the profile boots from the CD only once
+  (`boot_once`).
+- On the CD key page the cursor doesn't move to the second box by itself:
+  press Tab.
+- Without a network the wizard still asks: choose "Do not connect this
+  computer to a network at this time".
+- The display page wants its Test button pressed before OK.
+- After the first logon, run `A:\labsetup.cmd` from a floppy made of the
+  files `labctl prepare` writes (names must be 8.3). It also sets the
+  computer name, which counts from the next start.
+- Service packs: SP6a takes `-u -n -z` (unattended, no uninstall files, no
+  restart), the Security Rollup Package `-m -n -z`. Restart after SP6a.
+- NT 4.0 doesn't turn the PC off: it ends at "It is now safe to turn off your
+  computer", and `stop` quits QEMU after its timeout (`--timeout 20` is
+  enough).
+
+### QEMU: sound (SB16) needs IRQ 7
+
+NT doesn't detect the card: add "Creative Labs Sound Blaster 1.X, Pro, 16" in
+Control Panel, Multimedia, Devices (source: `I386` on the CD, then replace
+`sndblst.dll` and `sndblst.sys` with SP6a's).
+
+- With the card on its usual IRQ 5 the driver says "The Interrupt is in use by
+  another part of the system", though nothing uses it. NT installs its MPS
+  (APIC) HAL, and QEMU's BIOS most likely keeps IRQs 5, 9, 10 and 11 for PCI in
+  the table that HAL reads. IRQ 7 works: the profile has `sb16,irq=7`, and the
+  driver must be set to 7 as well (choosing 7 with the card still on 5 gives
+  "The sound card cannot be found with this Interrupt").
+- QEMU's SB16 has no MPU-401 port: set "MPU401 I/O Address" to Disable.
+
+### VirtualBox: a clone of the QEMU machine works
+
+`labctl clone nt4 NAME --engine vbox` boots (unlike XP). Notes:
+
+- The first start can stop at the logon picture, without the logon box:
+  restart it once (`stop --force`, `start --keep`).
+- "At least one service or driver failed" is the QEMU cards' drivers: set
+  `Start` to 4 for the services `sndblst` and `cirrus`.
+- The Cirrus display mode is invalid on VirtualBox's card, so Windows opens
+  Display Properties at every logon: `labset display 800 600 4` ends that
+  (the VGA driver has 16 colors).
+- Give the clone its own computer name.
+
+### Any engine: `exit N` in commands
+
+NT 4.0's `cmd.exe` ignores the number: `labctl run NAME "exit 3"` returns 0.
+Exit codes of programs come through.
 
 ## Windows 2000
 
@@ -126,7 +184,7 @@ Other things found on the way:
   leaves the header's sizes at 0: the samples are intact (44.1 kHz, 16-bit,
   stereo after the 44-byte header).
 
-### Any engine: automatic logon turns itself off
+### Any engine: automatic logon turns itself off (NT 4.0 too)
 
 - What it looks like: a machine that logged on by itself before stops at the
   logon box on a later boot, so labagent never starts and `labctl wait` times

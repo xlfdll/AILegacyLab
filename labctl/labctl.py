@@ -5,6 +5,7 @@ from .env in the project folder (NAME=value lines; the environment wins):
   AILAB_HOME   the lab's data folder (required)
   AILAB_QEMU   the QEMU folder (default: QEMU found on the PATH)
   AILAB_VBOX   the VirtualBox folder (default: its standard install folder)
+  AILAB_NAME_PREFIX, AILAB_WORKGROUP   guests' computer names and workgroup
 
 Layout of the data folder:
   machines\\NAME.json   a machine's definition
@@ -58,6 +59,8 @@ BANNER = ("labctl - Control the AI Legacy Lab Virtual Machines\n"
 
 HOME = os.environ.get("AILAB_HOME", "")
 QEMU = os.environ.get("AILAB_QEMU", "")
+NAME_PREFIX = os.environ.get("AILAB_NAME_PREFIX", "LAB-")
+WORKGROUP = os.environ.get("AILAB_WORKGROUP", "WORKGROUP")
 BASE_PORT = 47000          # machine i uses BASE_PORT + 10*i (+0 QMP, +1 serial)
 
 # Emulated hardware per kind of system. Sound: the cards Windows has drivers
@@ -69,8 +72,11 @@ PROFILES = {
                    note="Windows 95, 98, Me"),
     "nt3":    dict(cpu="486", memory=64, vga="cirrus", sound=["sb16"], disk="1G",
                    note="Windows NT 3.1, 3.5, 3.51"),
-    "nt4":    dict(cpu="pentium", memory=128, vga="cirrus", sound=["sb16"], disk="2G",
-                   note="Windows NT 4.0"),
+    # IRQ 7: the BIOS table NT reads (MPS) keeps IRQ 5 for PCI, so an SB16 there gets none.
+    # boot_once: its CD boots without asking for a key, so after the first
+    # restart setup has to go on from the disk.
+    "nt4":    dict(cpu="pentium", memory=128, vga="cirrus", sound=["sb16,irq=7"], disk="2G",
+                   boot_once=True, note="Windows NT 4.0"),
     # Windows 2000: 2 CPUs, or GUI setup restarts itself at the DTC step (a race; see
     # the README), and QEMU's disk-full workaround while installing.
     "w2k":    dict(cpu="pentium3", memory=256, vga="cirrus", sound=["sb16"], disk="8G",
@@ -491,7 +497,8 @@ def cmd_prepare(args):
     if not args.key:
         raise LabError("--key is needed")
     os.makedirs(out, exist_ok=True)
-    values = {"{PRODUCT_KEY}": args.key, "{COMPUTER_NAME}": (args.computer_name or "LAB" + args.name).upper()[:15]}
+    values = {"{PRODUCT_KEY}": args.key, "{COMPUTER_NAME}": (args.computer_name or NAME_PREFIX + args.name).upper()[:15],
+              "{WORKGROUP}": WORKGROUP}
     for f in os.listdir(src):
         with open(os.path.join(src, f), "rb") as h:
             data = h.read()
@@ -700,15 +707,29 @@ def start_vbox(args, m):
         sync_clock(m["name"])
 
 
+def background_python():
+    """The Python to run a background script with, and the process flags, so
+    that no console window opens. pythonw.exe comes from the real installation:
+    sys.executable can be a launcher (such as uv's), which starts python.exe
+    and with it a console."""
+    if os.name != "nt":
+        return sys.executable, 0
+    dirs = [sys.base_prefix, sys.prefix, os.path.dirname(sys.executable)]
+    if sys.prefix != sys.base_prefix:       # a virtual environment: stay in it
+        dirs.insert(0, os.path.dirname(sys.executable))
+    for d in dirs:
+        w = os.path.join(d, "pythonw.exe")
+        if os.path.exists(w):
+            return w, subprocess.DETACHED_PROCESS
+    return sys.executable, subprocess.CREATE_NO_WINDOW      # a hidden console, which its children share
+
+
 def start_bridge(m):
     """Starts serialbridge for a VirtualBox machine: it holds the machine's COM1
     pipe for the whole run and serves the agent on 127.0.0.1 (see serialbridge.py)."""
     here = os.path.dirname(os.path.abspath(__file__))
-    exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.exists(exe):
-        exe = sys.executable
-    flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-             | getattr(subprocess, "DETACHED_PROCESS", 0) * (exe == sys.executable))
+    exe, flags = background_python()
+    flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     return subprocess.Popen([exe, "-I", os.path.join(here, "serialbridge.py"), vbox.pipe_name(m["name"]),
                              str(m["serial_port"])], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
@@ -718,7 +739,8 @@ def stop_bridge(st):
     """serialbridge ends by itself when its machine stops; this makes sure."""
     pid = (st or {}).get("bridge")
     if pid and pid_alive(pid):
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)   # /T: a python shim starts the real interpreter
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))   # /T: a python shim starts the real interpreter
 
 
 def sync_clock(name):
@@ -813,8 +835,9 @@ def cmd_start(args):
          "-serial", f"tcp:127.0.0.1:{serial_port},server=on,wait=off",
          "-display", "sdl" if args.show else "none",
          # VNC on this computer only, so the screen can be watched at any
-         # time (labctl view) without disturbing the machine.
-         "-vnc", f"127.0.0.1:{m['slot']}"]
+         # time (labctl view) without disturbing the machine. It carries the
+         # sound too, for viewers that ask for it.
+         "-vnc", f"127.0.0.1:{m['slot']},audiodev=snd"]
     if m.get("smp"):
         q += ["-smp", str(m["smp"])]
     installing = bool(args.cd and args.keep and args.install)
@@ -836,7 +859,8 @@ def cmd_start(args):
         else:
             q += ["-drive", f"id=fd0,if=floppy,index=0,format=raw,file={qopt(fd)}" + ("" if args.floppy_write else ",readonly=on")]
     boot = {"disk": "c", "cd": "d", "floppy": "a"}[args.boot or ("cd" if args.cd and args.keep and args.install else "disk")]
-    q += ["-boot", f"order={boot}"]
+    once = installing and boot == "d" and PROFILES.get(m["profile"], {}).get("boot_once")
+    q += ["-boot", "order=c,once=d" if once else f"order={boot}"]
     if installing:
         q += PROFILES.get(m["profile"], {}).get("install_extra", [])
     q += m.get("extra", [])
@@ -1088,18 +1112,7 @@ def cmd_view(args):
         print(f"Opened a VNC viewer on {target}.")
         return
     here = os.path.dirname(os.path.abspath(__file__))
-    py = sys.executable
-    flags = 0
-    if os.name == "nt":
-        # No console window for the viewer: use pythonw.exe from the real
-        # installation (sys.executable can be a launcher such as uv's, which
-        # always opens a console), and failing that, hide the console.
-        for d in (sys.base_prefix, sys.prefix, os.path.dirname(py)):
-            w = os.path.join(d, "pythonw.exe")
-            if os.path.exists(w):
-                py = w
-                break
-        flags = subprocess.CREATE_NO_WINDOW if not py.lower().endswith("pythonw.exe") else subprocess.DETACHED_PROCESS
+    py, flags = background_python()
     subprocess.Popen([py, "-I", os.path.join(here, "labview.py"), *args.names, "--interval", str(args.interval),
                       "--zoom", str(args.zoom)] + (["--new-window"] if args.new_window else []),
                      close_fds=True, creationflags=flags)
