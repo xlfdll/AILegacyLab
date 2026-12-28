@@ -108,11 +108,17 @@ Other things found on the way:
   are already on the disk (no CD needed), and no restart is needed. Afterwards
   `Drivers32` has `wave`/`midi`/`mixer` = `wdmaud.drv`, and a volume icon
   appears in the tray.
-- Checked by recording (`labctl start w2k --record FILE.wav`): Windows'
-  startup sound, then XDMIDI playing, without dropouts, at about a quarter of
-  the level of a host render (the driver's default mixer levels). The FM synth
-  played at about half speed, because QEMU's emulated Pentium III is too slow
-  for it; that's the emulator, not the sound card.
+- Checked by recording (`labctl start w2k --record FILE.wav`): a 440 Hz test
+  tone and a WAV rendered on the host, played with `sndrec32 /play /close`,
+  come out clean (residual against the original about -60 to -77 dB) at about
+  half the original level (the driver's default mixer levels).
+- Programs that synthesize sound live can be too slow under TCG, and then
+  their output breaks up into many short gaps, which sounds distorted. For
+  example XDMIDI's Nuked OPL3 FM played at half speed with about 970 gaps of
+  ~10 ms in 37 s; its DOSBox emulator, about 4 times lighter, kept up (10
+  short gaps). To
+  tell the two apart, play a WAV rendered on the host: if that is clean, the
+  sound path is fine and the guest's CPU is the limit.
 - Not used: ES1370 (see "QEMU: ES1370 sound card"). AC97 not tried on
   Windows 2000.
 - QEMU's WAV recorder writes only while the guest plays, and a forced `stop`
