@@ -126,9 +126,9 @@ def create(lab_path, m, disk_size_mb=None, from_image=None):
            "--graphicscontroller", "vboxvga", "--vram", "16", "--mouse", "ps2", "--keyboard", "ps2",
            "--firmware", "bios", "--boot1", "disk", "--boot2", "dvd", "--boot3", "none", "--boot4", "none",
            "--nic1", "none", "--usb-ohci", "off", "--usb-ehci", "off", "--usb-xhci", "off",
-           "--audio-enabled", "on", "--audio-driver", "null", "--audio-controller", m.get("vbox_audio", "ac97"),
-           "--audio-out", "on", "--audio-in", "off",
-           "--uart1", "0x3F8", "4", "--uart-mode1", "server", pipe_name(name),
+           "--audio-enabled", "on", "--audio-driver", "was", "--audio-controller", m.get("vbox_audio", "ac97"),
+           "--audio-out", "off", "--audio-in", "off",
+           "--uart1", "0x3F8", "4", "--uart-mode1", "server", pipe_name(name), "--uart-type1", UART,
            *rdp_settings(m))
     # PIIX3 IDE, as in QEMU's pc machine: a disk moved over from QEMU boots unchanged.
     manage(lab_path, "storagectl", name, "--name", "IDE", "--add", "ide", "--controller", "PIIX3")
@@ -193,6 +193,16 @@ def drop_snapshots(lab_path, name):
             manage(lab_path, "snapshot", name, "delete", s)
 
 
+# VirtualBox's default 16550A sometimes leaves NT's serial driver stuck in its
+# interrupt handler while Windows starts (docs/vm-issues.md); the 16450 doesn't.
+UART = "16450"
+
+
+def set_sound(lab_path, name, on):
+    """Lets the running machine play on the host's sound device, or silences it."""
+    manage(lab_path, "controlvm", name, "audioout", "on" if on else "off", check=False)
+
+
 def start(lab_path, m, keep=False, ready=False, cd=None, show=False, log=None, floppy=None, install=False):
     """Starts the machine (VBoxHeadless, or a window with show) and returns
     the process. Throwaway unless keep; ready resumes the saved running state."""
@@ -202,7 +212,7 @@ def start(lab_path, m, keep=False, ready=False, cd=None, show=False, log=None, f
         drop_snapshots(lab_path, name)          # changes go to the base disk
     else:
         if CLEAN not in snaps:
-            manage(lab_path, "snapshot", name, "take", CLEAN, "--description", "labctl: state throwaway sessions return to")
+            manage(lab_path, "snapshot", name, "take", CLEAN, "--description", "LabCtl: state throwaway sessions return to")
         target = READY if ready else CLEAN
         if ready and READY not in snaps:
             raise VBoxError(f"{name} has no saved ready state (labctl savestate {name})")
@@ -214,10 +224,11 @@ def start(lab_path, m, keep=False, ready=False, cd=None, show=False, log=None, f
         manage(lab_path, "storageattach", name, "--storagectl", "Floppy", "--port", "0", "--device", "0",
                "--type", "fdd", "--medium", floppy or "emptydrive", check=False)
         manage(lab_path, "modifyvm", name, "--boot1", "dvd" if install else "disk", "--boot2", "disk" if install else "dvd")
-        manage(lab_path, "modifyvm", name, "--audio-driver", "dsound" if show else "null", check=False)
+        manage(lab_path, "modifyvm", name, "--audio-driver", "was",
+               "--audio-out", "on" if show else "off", check=False)
         # Machines made before the pipe: switch COM1 over (a ready state keeps the
         # mode it was saved with, so run labctl savestate again after this).
-        manage(lab_path, "modifyvm", name, "--uart-mode1", "server", pipe_name(name))
+        manage(lab_path, "modifyvm", name, "--uart-mode1", "server", pipe_name(name), "--uart-type1", UART)
     exe = os.path.join(VBOX_DIR, "VirtualBoxVM.exe" if show else "VBoxHeadless.exe")
     args = [exe, "--startvm", name] if show else [exe, "--startvm", name, "--vrde", "config"]
     flags = 0 if show else getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -242,7 +253,7 @@ def save_ready(lab_path, name):
     if READY in snapshots(lab_path, name):
         manage(lab_path, "snapshot", name, "delete", READY)
     manage(lab_path, "snapshot", name, "take", READY, "--live",
-           "--description", "labctl: booted, agent answering")
+           "--description", "LabCtl: booted, agent answering")
 
 
 def power(lab_path, name, how):

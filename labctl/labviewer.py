@@ -1,14 +1,14 @@
-"""labview - shows lab machines' screens in a window, without disturbing them.
+"""labviewer - shows lab machines' screens in a window, without disturbing them.
 
-    labview NAME [NAME ...] [--interval SECONDS] [--zoom 0.5|1] [--new-window]
+    labviewer NAME [NAME ...] [--interval SECONDS] [--zoom 0.5|1] [--new-window]
 
-Each machine has a tab. If labview is already open, the machines are added to
+Each machine has a tab. If labviewer is already open, the machines are added to
 that window (--new-window opens another one). Only the tab in front is
 refreshed; the others wait. Ctrl+Tab and Ctrl+Shift+Tab switch tabs, Ctrl+W
 closes one.
 
 The speaker button (or Ctrl+M) plays the sound of the machine in front; it is
-off at first. QEMU machines only (their sound comes over VNC).
+off at first. QEMU sends it over VNC; VirtualBox plays it on the host itself.
 
 It watches live over VNC when the machine has it (machines started by
 labctl after VNC was added), and otherwise refreshes a screenshot taken
@@ -49,7 +49,7 @@ except (ImportError, OSError, AttributeError):
 
 labctl.WATCH_ONLY = True
 
-BANNER = ("labview - Watch the Screens of AI Legacy Lab Machines\n"
+BANNER = ("LabViewer - Watch the Screens of AI Legacy Lab Machines\n"
           "Version 1.0\n"
           "(C) 2026 Xlfdll Workstation")
 
@@ -63,13 +63,15 @@ class Frame:
         self.bgrx = bytearray()        # VNC: 4 bytes a pixel, B G R X
         self.png = None                # screenshots: PNG file to load
         self.dirty = False
-        self.status = "connecting..."
+        self.status = "Connecting..."
         self.done = False
         self.rdp = None                # VirtualBox: (port, width, height) of a live RDP view
         self.visible = threading.Event()    # set while the machine's tab is in front
         self.sock = None               # VNC connection, to end the reader when the tab closes
         self.send_lock = threading.Lock()   # the window (sound on/off) and the reader both send
-        self.has_sound = False         # the machine's VNC server offers its sound
+        self.has_sound = False         # the machine's sound can be played
+        self.vbox_name = None          # a VirtualBox machine with sound: its name
+        self.sound_lock = threading.Lock()
         self.sound_on = False          # the window wants it played
         self.player = None
         self.has_keys = False          # the VNC server takes PC key numbers
@@ -98,13 +100,26 @@ class Frame:
         if on == self.sound_on:
             return
         self.sound_on = on
-        if self.has_sound:
+        if self.vbox_name:
+            self.vbox_sound()
+        elif self.has_sound:
             try:
                 self.send(sound_request(on))
             except OSError:
                 pass                   # disconnected: the reader notices
         if not on:
             self.stop_player()
+
+    def vbox_sound(self):
+        """VirtualBox plays the sound itself: switches its output (in the background)."""
+        name = self.vbox_name
+
+        def switch():
+            with self.sound_lock:                           # in order; the last click counts
+                labctl.vbox.set_sound(labctl.path, name, self.sound_on)
+        thread = threading.Thread(target=switch)
+        thread.start()
+        return thread
 
     def stop_player(self):
         player, self.player = self.player, None
@@ -114,6 +129,7 @@ class Frame:
     def close(self):
         self.done = True
         self.visible.set()
+        self.set_sound(False)
         self.stop_player()
         if self.sock:
             try:
@@ -205,7 +221,7 @@ def vnc_session(name, sock, frame):
         frame.width, frame.height = w, h
         frame.bgrx = bytearray(w * h * 4)
         frame.png = None                                    # an earlier run may have used screenshots
-        frame.status = "live (VNC)"
+        frame.status = "Live (VNC)"
     sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
     while not frame.done:
         kind = recv_exact(sock, 1)[0]
@@ -274,23 +290,42 @@ def rdp_reader(name, frame):
             return False
         time.sleep(0.5)
         info = labctl.vbox.info(labctl.path, name)
-    try:
-        w, h = (int(x) for x in info.get("VideoMode", "1024,768").split(",")[:2])
-    except ValueError:
-        w, h = 1024, 768
-    with frame.lock:
-        frame.rdp = (int(info["vrdeport"]), w or 1024, h or 768)
-        frame.status = "live (RDP)"
+    port = int(info["vrdeport"])
+    # A ready state saved before LabCtl used the host's sound device has "null".
+    frame.has_sound = info.get("audio", "none") not in ("none", "null")
+    if frame.has_sound:
+        frame.vbox_name = name
+        if frame.sound_on:
+            frame.vbox_sound()
+    ticks = 0
     while not frame.done and labctl.run_state(name):
+        if ticks % 2 == 0 and (ticks == 0 or frame.visible.is_set()):
+            # The screen mode changes while the machine starts, for example:
+            # the window follows.
+            if ticks:
+                info = labctl.vbox.info(labctl.path, name)
+            try:
+                w, h = (int(x) for x in info.get("VideoMode", "").split(",")[:2])
+            except ValueError:
+                w = h = 0
+            with frame.lock:
+                if w and h:
+                    frame.rdp = (port, w, h)
+                elif not frame.rdp:
+                    frame.rdp = (port, 1024, 768)
+                frame.status = "Live (RDP)"
+        ticks += 1
         time.sleep(1)
     with frame.lock:
         frame.rdp = None
-        frame.status = "the machine has stopped"
+        frame.has_sound = False
+        frame.vbox_name = None
+        frame.status = STOPPED
     return True
 
 
 def screendump_reader(name, frame, interval):
-    png = labctl.path("out", f"{name}-labview.png")
+    png = labctl.path("out", f"{name}-labviewer.png")
     try:
         while frame.wait_visible(name) and labctl.run_state(name):
             try:
@@ -299,13 +334,13 @@ def screendump_reader(name, frame, interval):
                 with frame.lock:
                     frame.png = png
                     frame.dirty = True
-                    frame.status = f"screenshot every {interval:g} s" + (" (VirtualBox)" if vb else " (no VNC on this machine)")
+                    frame.status = f"Screenshot Every {interval:g} s" + (" (VirtualBox)" if vb else " (No VNC on This Machine)")
             except (OSError, labctl.LabError, socket.timeout):
                 pass                                        # busy or rebooting: skip a frame
             time.sleep(interval)
     finally:
         with frame.lock:
-            frame.status = "the machine has stopped"
+            frame.status = STOPPED
         time.sleep(1.5)                                     # let the window load the last frame
         try:
             os.remove(png)
@@ -367,29 +402,29 @@ def machine_info(name):
              f"CPU:\t{m['cpu']}",
              f"Memory:\t{m['memory']} MB",
              f"Video:\t{m['vga']}",
-             f"Sound:\t{', '.join(m['sound']) or 'none'}"]
+             f"Sound:\t{', '.join(m['sound']) or 'None'}"]
     disk = m["disk"]
     used = os.path.getsize(disk) if os.path.exists(disk) else 0
     virt = qcow2_virtual_size(disk) if disk.endswith(".qcow2") else vdi_virtual_size(disk)
     lines.append(f"Disk:\t{disk}")
-    lines.append(f"\t{size_text(virt) if virt else '?'} disk, {size_text(used)} used on the host")
-    lines.append(f"Share:\t{labctl.path('share') if m.get('share', True) else 'not attached'}")
+    lines.append(f"\t{size_text(virt) if virt else '?'} Disk, {size_text(used)} Used on the Host")
+    lines.append(f"Share:\t{labctl.path('share') if m.get('share', True) else 'Not Attached'}")
     if st:
         if st.get("engine") == "vbox":
             st = dict(st, vnc=None, qmp="-")
         cmd = st.get("command", [])
         share_off = m.get("share", True) and not any(a.startswith("file=fat:") and "index=1" in a for a in cmd)
         if share_off:
-            lines[-1] = "Share:\tnot attached this time"
-        lines += [f"CD:\t{st.get('cd') or drive_file(cmd, 'cd0') or 'empty'}"]
+            lines[-1] = "Share:\tNot Attached This Time"
+        lines += [f"CD:\t{st.get('cd') or drive_file(cmd, 'cd0') or 'Empty'}"]
         fd = drive_file(cmd, "fd0")
         if fd:
             lines.append(f"Floppy:\t{fd}")
         started = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.get("started", 0)))
         lines += ["",
-                  f"State:\trunning since {started}",
-                  f"Changes:\t{'kept on the disk' if st.get('keep') else 'thrown away when it stops'}",
-                  f"Ports:\tVNC {st['vnc'] if st.get('vnc') else 'none'}, agent {st['serial']}, control {st['qmp']} (127.0.0.1)",
+                  f"State:\tRunning Since {started}",
+                  f"Changes:\t{'Kept on the Disk' if st.get('keep') else 'Thrown Away When It Stops'}",
+                  f"Ports:\tVNC {st['vnc'] if st.get('vnc') else 'None'}, Agent {st['serial']}, Control {st['qmp']} (127.0.0.1)",
                   f"Process:\t{st['pid']}"]
     else:
         lines += ["", "State:\tstopped"]
@@ -398,8 +433,9 @@ def machine_info(name):
 
 # ---- one machine's tab -------------------------------------------------------------
 
-STOPPED = "the machine has stopped"
+STOPPED = "Machine Stopped"
 DARK, STRIP, GRAY, WHITE, RED = "#202020", "#303030", "#a0a0a0", "#ffffff", "#a01c1c"
+DIM, DIM_RED = "#505050", "#c06060"       # disabled buttons, on DARK and on RED
 MUTED, SPEAKER = "\U0001f507", "\U0001f50a"
 KEYBOARD = "\u2328"
 DOT_RUNNING, DOT_STOPPED, DOT_WAITING = "#4cc261", "#e05050", "#c0a040"
@@ -459,7 +495,7 @@ class MachineView:
                 time.sleep(1)
                 if not frame.done and labctl.run_state(name):   # still running: VNC may not be up yet
                     with frame.lock:
-                        frame.status = f"reconnecting ({e.__class__.__name__})"
+                        frame.status = f"Reconnecting ({e.__class__.__name__})"
             time.sleep(0.5)
 
     def status(self):
@@ -468,7 +504,7 @@ class MachineView:
 
     def dot(self):
         text = self.status()
-        return DOT_STOPPED if text == STOPPED else DOT_WAITING if text.startswith(("connecting", "reconnecting", "RDP:")) else DOT_RUNNING
+        return DOT_STOPPED if text == STOPPED else DOT_WAITING if text.startswith(("Connecting", "Reconnecting", "RDP:")) else DOT_RUNNING
 
     def show(self):
         self.area.pack()
@@ -520,14 +556,14 @@ class MachineView:
     def input_text(self):
         """What the status bar says about input."""
         if not self.input_on:
-            return "view only"
+            return "View Only"
         if self.view:
-            return "input on: click the picture, Ctrl+Alt+End for Ctrl+Alt+Del"
+            return "Input On: Click the Picture; Ctrl+Alt+End Sends Ctrl+Alt+Del"
         if not self.frame.has_keys:
-            return "input on, but not possible now"
+            return "Input On, but Not Available Now"
         if self.window.capture:
-            return "input captured: Right Ctrl lets go, with Del: Ctrl+Alt+Del"
-        return "input on: click the picture to take control"
+            return "Input Captured: Right Ctrl Releases It; Right Ctrl+Del Sends Ctrl+Alt+Del"
+        return "Input On: Click the Picture to Take Control"
 
     def rdp_size(self):
         _, w, h = self.key
@@ -586,7 +622,7 @@ class MachineView:
         with frame.lock:
             want = frame.rdp
         if want and want != self.key and self.view:
-            self.rdp_close()                                # screen mode or port changed
+            self.rdp_close()                                # screen mode or port changed: connect again
         if want and not self.view and time.time() >= self.retry:
             self.rdp_open(want)
         elif not want and self.view:
@@ -654,13 +690,13 @@ class Window:
                              cursor="hand2", padx=6)
         self.keys.pack(side="right")
         self.keys.bind("<Button-1>", self.toggle_input)
-        self.keys.bind("<Enter>", lambda e: self.keys.configure(foreground=WHITE))
-        self.keys.bind("<Leave>", lambda e: self.color_keys())
+        self.hovered = None
+        for b in (self.keys, self.sound):
+            b.bind("<Enter>", lambda e, b=b: self.hover_button(b))
+            b.bind("<Leave>", lambda e: self.hover_button(None))
         root.bind("<Control-i>", self.toggle_input)
         hover(self.info)
         hover(self.zoom)
-        self.sound.bind("<Enter>", lambda e: self.sound.configure(foreground=WHITE))
-        self.sound.bind("<Leave>", lambda e: self.color_sound())
         root.bind("<Control-m>", self.toggle_sound)
         root.bind("<Control-Tab>", lambda e: self.step(1))
         root.bind("<Control-Shift-Tab>", lambda e: self.step(-1))
@@ -701,8 +737,8 @@ class Window:
             self.current.hide()
         self.current = view
         view.show()
-        self.color_keys()
-        self.root.title(f"{view.name} - labview")
+        self.color_buttons()
+        self.root.title(f"{view.name} - LabViewer")
         for v, (tab, dot, text, cross) in self.tabs.items():
             bg = DARK if v is view else STRIP
             for w in (tab, dot, text, cross):
@@ -741,9 +777,9 @@ class Window:
             names = []
         for n in names:
             if n not in shown:
-                menu.add_command(label=n + ("  (running)" if labctl.run_state(n) else ""), command=lambda n=n: self.open(n))
+                menu.add_command(label=n + ("  (Running)" if labctl.run_state(n) else ""), command=lambda n=n: self.open(n))
         if menu.index("end") is None:
-            menu.add_command(label="Every machine is open", state="disabled")
+            menu.add_command(label="Every Machine Is Open", state="disabled")
         menu.tk_popup(self.plus.winfo_rootx(), self.plus.winfo_rooty() + self.plus.winfo_height())
 
     def show_info(self, _event=None):
@@ -759,26 +795,46 @@ class Window:
         self.zoom.configure(text="0.5x" if self.half else "1x")
         self.current.set_zoom()
 
-    def color_sound(self):
-        self.sound.configure(foreground=DOT_RUNNING if self.sound_on else GRAY)
+    def sound_works(self):
+        view = self.current
+        return view.status() != STOPPED and view.frame.has_sound
+
+    def input_works(self):
+        view = self.current
+        return view.status() != STOPPED and bool(view.view or view.frame.has_keys)
+
+    def hover_button(self, button):
+        self.hovered = button
+        self.color_buttons()
+
+    def color_buttons(self):
+        """Colors the input and sound buttons; dim: no effect now (the machine
+        is stopped or can't do it), clicks and shortcuts are ignored."""
+        dim = DIM_RED if self.bar.cget("background") == RED else DIM
+        for button, works, color in ((self.keys, self.input_works(), DOT_WAITING if self.current.input_on else GRAY),
+                                     (self.sound, self.sound_works(), DOT_RUNNING if self.sound_on else GRAY)):
+            color, cursor = (WHITE if button is self.hovered else color, "hand2") if works else (dim, "arrow")
+            if str(button.cget("foreground")) != color or str(button.cget("cursor")) != cursor:
+                button.configure(foreground=color, cursor=cursor)
 
     def toggle_sound(self, _event=None):
+        if not self.sound_works():
+            return
         self.sound_on = not self.sound_on
         self.sound.configure(text=SPEAKER if self.sound_on else MUTED)
-        self.color_sound()
+        self.color_buttons()
         self.current.frame.set_sound(self.sound_on)
-
-    def color_keys(self):
-        self.keys.configure(foreground=DOT_WAITING if self.current.input_on else GRAY)
 
     def toggle_input(self, _event=None):
         """Allows input to the machine in front, or makes it view-only again."""
+        if not self.input_works():
+            return
         self.release_input()
         view = self.current
         view.set_input(not view.input_on)
         if not view.input_on:
             self.root.focus_force()
-        self.color_keys()
+        self.color_buttons()
 
     def capture_input(self):
         """A click on a QEMU machine's picture: its keyboard and mouse from now on."""
@@ -826,8 +882,11 @@ class Window:
             if dot.cget("foreground") != color:
                 dot.configure(foreground=color)
         text = self.current.status()
-        no_sound = "  -  no sound from this machine" if self.sound_on and text != STOPPED and not self.current.frame.has_sound else ""
-        self.status.configure(text=f"  {text}  -  {self.current.input_text()}{no_sound}")
+        if text != STOPPED:
+            text += f"  -  {self.current.input_text()}"
+            if self.sound_on and not self.current.frame.has_sound:
+                text += "  -  No Sound on This Machine"
+        self.status.configure(text=f"  {text}")
         # A stopped machine turns the status bar red.
         stopped = text == STOPPED
         bg = RED if stopped else DARK
@@ -835,6 +894,7 @@ class Window:
             for w in (self.bar, self.status, self.keys, self.sound, self.zoom, self.info):
                 w.configure(background=bg)
             self.status.configure(foreground=WHITE if stopped else GRAY)
+        self.color_buttons()
         self.root.after(66, self.refresh)                   # about 15 frames a second
 
     def run(self):
@@ -844,15 +904,15 @@ class Window:
 
 # ---- one window for every "labctl view" ---------------------------------------------
 
-HELLO = "labview 1"         # first line of a request and of its answer
+HELLO = "labviewer 1"         # first line of a request and of its answer
 
 
 def port_file():
-    return labctl.path("run", "labview.port")
+    return labctl.path("run", "labviewer.port")
 
 
 def hand_over(names):
-    """Asks an open labview to show the machines. False if none is open."""
+    """Asks an open labviewer to show the machines. False if none is open."""
     try:
         with open(port_file()) as f:
             port = int(f.read())
@@ -864,7 +924,7 @@ def hand_over(names):
 
 
 def listen(requests):
-    """Takes machine names from later labview commands (this computer only)."""
+    """Takes machine names from later labviewer commands (this computer only)."""
     server = socket.create_server(("127.0.0.1", 0))
     os.makedirs(labctl.path("run"), exist_ok=True)
     with open(port_file(), "w") as f:
@@ -903,7 +963,7 @@ def forget(port):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="labview", description=BANNER, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="labviewer", description=BANNER, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("names", nargs="+", metavar="name", help="the machines, a tab each")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between screenshots without VNC")
     ap.add_argument("--zoom", type=float, choices=[0.5, 1.0], default=1.0, help="start at this zoom (the 1x/0.5x button switches)")
@@ -913,7 +973,7 @@ def main(argv=None):
         for n in args.names:
             labctl.load_machine(n)
     except labctl.LabError as e:
-        print(f"labview: {e}", file=sys.stderr)
+        print(f"LabViewer: {e}", file=sys.stderr)
         return 1
     if not args.new_window and hand_over(args.names):
         return 0

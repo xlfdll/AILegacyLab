@@ -71,7 +71,7 @@ def main():
         fails += not ok
 
     p.send(b"\nPING\n")
-    r = p.line(); check("PING", r.startswith("OK labagent 1.0 NT"), r)
+    r = p.line(); check("PING", r.startswith("OK LabAgent 1.0 NT"), r)
     cmd = b"echo hello& echo err 1>&2& exit /b 7"
     r, out = run(p, f"SHELL 0 {len(cmd)}", cmd)
     check("SHELL output and exit code", r == "EXIT 7" and b"hello" in out and b"err" in out, f"{r} {out!r}")
@@ -90,6 +90,10 @@ def main():
     cmd = b"echo " + b"x" * 1500 + b"END"
     r, out = run(p, f"SHELL 0 {len(cmd)}", cmd)
     check("SHELL command of 1500 characters", r == "EXIT 0" and b"xEND" in out, f"{r} {len(out)} bytes")
+    # Commands get an empty input: without one, xcopy quits silently.
+    cmd = b"sort <nul & set /p x= & echo input ok"
+    r, out = run(p, f"SHELL 5000 {len(cmd)}", cmd)
+    check("SHELL has an empty input", b"input ok" in out and len(out) < 20, f"{r} {out!r}")
     cmd = b"cmd.exe /c exit 3"
     r, out = run(p, f"RUN 0 {len(cmd)}", cmd)
     check("RUN", r == "EXIT 3", r)
@@ -111,17 +115,17 @@ def main():
     p.send(b"PUT 5 C:\\no\\such\\dir\\x\nabcde")
     r = p.line(); check("PUT to a bad path consumes the data", r.startswith("ERR "), r)
     p.send(b"PING\n")
-    r = p.line(); check("still in step afterwards", r.startswith("OK labagent"), r)
+    r = p.line(); check("still in step afterwards", r.startswith("OK LabAgent"), r)
     big = b"QUIT\nSHUTDOWN\n" + b"x" * 4100           # refused: its payload must not run as commands
     p.send(f"SHELL 0 {len(big)}\n".encode() + big)
     r = p.line(); check("oversized command refused", r == "ERR bad command", r)
     p.send(b"PING\n")
-    r = p.line(); check("its payload was skipped", r.startswith("OK labagent"), r)
+    r = p.line(); check("its payload was skipped", r.startswith("OK LabAgent"), r)
     longpath = "C:\\" + "\\".join(["d" * 60] * 9) + "\\x"     # about 560 characters
     p.send(f"GET {longpath}\n".encode())
     r = p.line(); check("error with a long path", r.startswith("ERR "), r[:60])
     p.send(b"PING\n")
-    r = p.line(); check("agent alive after it", r.startswith("OK labagent"), r)
+    r = p.line(); check("agent alive after it", r.startswith("OK LabAgent"), r)
     p.send(b"FOO\n")
     r = p.line(); check("unknown command", r.startswith("ERR unknown"), r)
     p.send(b"QUIT\n")

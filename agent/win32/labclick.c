@@ -10,7 +10,7 @@
  */
 #include <windows.h>
 
-#define BANNER "labclick - Click the Mouse Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
+#define BANNER "LabClick - Click the Mouse Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
 
 static void out(const char *s)
 {
@@ -72,7 +72,7 @@ static int run(void)
     next_word(p, how, sizeof(how));
 
     if (!SetCursorPos(x, y)) {
-        out("labclick: can't move the mouse (no interactive desktop?)\r\n");
+        out("LabClick: can't move the mouse (no interactive desktop?)\r\n");
         return 1;
     }
     Sleep(100);

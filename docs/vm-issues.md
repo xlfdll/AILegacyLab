@@ -2,7 +2,7 @@
 
 Problems that particular guest systems have in QEMU or VirtualBox, what they
 look like, and how the lab works around them. Problems of the lab's own tools
-(labctl, labagent) are in the README's Status section.
+(LabCtl, LabAgent) are in the README's Status section.
 
 When a new problem turns up, add it here under its system and engine: what it
 looks like, the cause if known, the fix, and what was tried without effect.
@@ -34,7 +34,7 @@ interrupt. No profile uses it.
   Integer-only code (XDMIDI's FM synth) was identical everywhere.
   So was SSE2 code: the x64 build's ECW render on `xp64` matches the host's.
 
-### VirtualBox: the serial port (labagent's connection)
+### VirtualBox: the serial port (LabAgent's connection)
 
 - Its TCP server mode (`--uart-mode1 tcpserver PORT`) listens on every network
   interface (`0.0.0.0`), with no way to choose the address: anyone on the
@@ -45,7 +45,15 @@ interrupt. No profile uses it.
   boot): its read times out, it disconnects, and from then on every open fails
   with "pipe busy" (error 231) for the rest of the run. So `serialbridge`
   opens the pipe once when the machine starts and holds it, relaying to
-  labctl on 127.0.0.1, and drops data the guest doesn't take within 2 s.
+  LabCtl on 127.0.0.1, and drops data the guest doesn't take within 2 s.
+
+### VirtualBox: sound over RDP is distorted
+
+VirtualBox's RDP server sends the guest's sound at double pitch with gaps (a
+440 Hz tone arrives as bursts of 880 Hz), whatever quality the client asks
+for. LabViewer therefore leaves the sound out of RDP: the machine plays on the
+host (`--audio-driver was`), and LabViewer's button switches that on and off
+(`controlvm NAME audioout on|off`). Measured that way: 440.00 Hz, no gaps.
 
 ### QEMU to VirtualBox
 
@@ -76,13 +84,13 @@ can be cloned: see its section.
 - At the first logon, press Enter with an empty password: Windows doesn't ask
   again.
 - Setup finds the SB16 and the Cirrus display by itself.
-- To replace labagent, `put` it as `C:\WINDOWS\labagent.new` and a
+- To replace LabAgent, `put` it as `C:\WINDOWS\labagent.new` and a
   `C:\WINDOWS\wininit.ini` with `[rename]` and
   `C:\WINDOWS\labagent.exe=C:\WINDOWS\labagent.new`, then restart.
 
 ### Shell commands (any engine)
 
-Commands go through COMMAND.COM: about 90 characters at most (labagent refuses
+Commands go through COMMAND.COM: about 90 characters at most (LabAgent refuses
 longer ones), no `&`, no error output, output only when the command has ended.
 A 32-bit console program's output is safest through a file: `run NAME
 "program > C:\out.txt"`, then `type` it.
@@ -101,9 +109,12 @@ A 32-bit console program's output is safest through a file: `run NAME
   run `A:SETUP /G` (`/G`: no uninstall disk).
 - Setup doesn't install the mouse driver: `EXPAND A:\MOUSE.CO_
   C:\DOS\MOUSE.COM` (disk 2).
+- An empty drive makes COMMAND.COM ask "Abort, Retry, Fail?" where nobody sees
+  it; LabAgent runs it with `/F` (always Fail).
 - `setup/dos/` has the CONFIG.SYS and AUTOEXEC.BAT used here. They need
   `OAKCDROM.SYS` (CD-ROM driver) from the Windows 98 boot floppy in `C:\DOS`.
-  They must have DOS line endings.
+  They must have DOS line endings. AUTOEXEC.BAT also starts
+  `C:\LABAGENT.EXE` (in the share, `D:\DOS`).
 - Windows 3.11 setup looks for programs on the empty CD drive too: Cancel
   "Cannot read from drive E" each time.
 
@@ -118,6 +129,42 @@ this name for the 2.0 driver file too):
     [sndblst.drv]
     port=220
     int=5
+
+## Windows NT 3.51
+
+### QEMU: installing
+
+- The CD doesn't boot. Make the three setup floppies in DOS or another
+  Windows with `WINNT /OX` (in `I386`), and start with `--boot floppy
+  --install`. DOS can't format QEMU's floppies: use ready-made FAT images.
+- **After setup: "A disk read error occurred".** QEMU guesses the disk's BIOS
+  geometry at every start, and guesses differently once the disk has a
+  partition (seen with a 1 GB disk). The profile fixes it to LBA (`chs`, QEMU's
+  `bios-chs-trans=lba`); `none`, `large` and `rechs` don't start.
+- After the first logon (user Administrator; the box starts empty), put in the
+  floppy from `labctl prepare` and run `A:\labsetup.cmd` with File, Run.
+  Eject it before restarting: the PC would try to start from it.
+- `win.ini`'s `run=` and `load=` lines, which start programs at logon, take
+  every word for a program: no arguments. `labset autologon` therefore writes
+  a script, `labauto.cmd`.
+- Drive letters: C:, the share as D:, the CD as E:. Setup dialogs suggest
+  `D:\i386`: change it.
+- Shutting down ends at "It is now safe to turn off your computer".
+
+### QEMU: display
+
+NT 3.51's Cirrus driver doesn't know the GD5446 of `-vga cirrus` ("At least one
+service or driver failed": `cirrus`). QEMU's ISA card, `-vga none -device
+isa-cirrus-vga`, is an older GD5430 and works: add "Cirrus Compatible Graphics
+Adapter" in Control Panel, Display, Change Display Type. The profile uses it.
+Up to 1024x768 in 16-bit color. Programs can't change the mode (no
+`ChangeDisplaySettings` before NT 4.0): use Control Panel and its Test button.
+
+### QEMU: sound (SB16)
+
+Control Panel, Drivers, Add, "Creative Labs Sound Blaster 1.X, Pro, 16". With
+the card on IRQ 7, as on NT 4.0 (IRQ 5 wasn't tried), it is found by itself.
+Set "MPU401 I/O Address" to Disable: QEMU's card has none.
 
 ## Windows NT 4.0
 
@@ -141,8 +188,7 @@ read a `winnt.sif`, which hasn't been tried. Notes:
 - Service packs: SP6a takes `-u -n -z` (unattended, no uninstall files, no
   restart), the Security Rollup Package `-m -n -z`. Restart after SP6a.
 - NT 4.0 doesn't turn the PC off: it ends at "It is now safe to turn off your
-  computer", and `stop` quits QEMU after its timeout (`--timeout 20` is
-  enough).
+  computer", and `stop` quits QEMU when the disk has been quiet for a while.
 
 ### QEMU: sound (SB16) needs IRQ 7
 
@@ -167,20 +213,65 @@ Control Panel, Multimedia, Devices (source: `I386` on the CD, then replace
 - "At least one service or driver failed" is the QEMU cards' drivers: set
   `Start` to 4 for the services `sndblst` and `cirrus`.
 - The Cirrus display mode is invalid on VirtualBox's card, so Windows opens
-  Display Properties at every logon: `labset display 800 600 4` ends that
-  (the VGA driver has 16 colors).
+  Display Properties at every logon. Install the display driver (below), or
+  `labset display 800 600 4` ends that with the VGA driver (16 colors).
 - Give the clone its own computer name.
-- labview's input over RDP: the guest's PS/2 mouse gets movements, so NT's
+- LabViewer's input over RDP: the guest's PS/2 mouse gets movements, so NT's
   mouse acceleration makes its pointer drift from yours. Fixed in `nt4vb` with
   `MouseSpeed`, `MouseThreshold1` and `MouseThreshold2` = `"0"` in
   `HKCU\Control Panel\Mouse`. If the pointers still differ, push the
   pointer into a corner of the picture. (XP with the Guest Additions gets
   positions and needs nothing.)
 
+### VirtualBox: startup freezes with the 16550A serial chip
+
+- **Looks like:** now and then NT 4.0 stops while starting or logging on: a
+  plain desktop with an hourglass, or the logon picture. The agent doesn't
+  answer; keys can move it along for a moment.
+- **Cause:** NT's serial driver is stuck in its COM1 interrupt handler.
+  `VBoxManage debugvm NAME info apic` shows the port's vector in service (ISR)
+  and `info ioapic` its pin (4) requested again, while `getregisters eip edx`
+  shows reads of 3F8-3FA over and over. It happens with VirtualBox's default
+  UART, the 16550A (with FIFO), while LabAgent's port is a named pipe. Why the
+  FIFO model does this isn't known.
+- **Fix:** the older 16450 (no FIFO): `modifyvm NAME --uart-type1 16450`.
+  LabCtl sets it at every start. 16550A: froze on the 4th restart in one run
+  and the 1st in another; 16450: 15 of 15 fine.
+- **No cost found:** 1 MB copied in 9 s on `xpvb` (114 KB/s). A real 16450
+  loses characters at high speeds; the emulated one waits for the guest.
+- Not the cause: the display driver (it froze without it too).
+- A ready state keeps the chip it was saved with: `labctl savestate` again.
+
+### VirtualBox: display driver
+
+NT 4.0 has no driver for VirtualBox's card and falls back to its VGA driver
+(800x600 in 16 colors at most). The Guest Additions disc has one
+(`VBoxVideoEarlyNT.inf` in `VBoxWindowsAdditions-x86.exe`, which 7-Zip opens).
+Installed without its setup program:
+
+- Copy `VBoxVideo.sys` to `system32\drivers` and `VBoxDisp.dll` to `system32`.
+- Create the service `VBoxVideo` (`Type` 1, `Start` 1, `ErrorControl` 0,
+  `Group` `Video`, `ImagePath` `System32\drivers\VBoxVideo.sys`) with a key
+  `Device0`: `InstalledDisplayDrivers` (REG_MULTI_SZ) `VBoxDisp`,
+  `VgaCompatible` 0.
+- Put the mode in `HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current\
+  System\CurrentControlSet\Services\VBoxVideo\Device0`:
+  `DefaultSettings.XResolution`, `.YResolution`, `.BitsPerPel`, `.VRefresh`.
+- Restart. In `nt4vb` with the 16450 serial chip: 15 of 15 restarts fine.
+
+The logon is faster then, and can come before the serial driver, which NT
+starts as an automatic service: older LabAgents stop with "cannot open the
+serial port". LabAgent now waits up to a minute for the port.
+
 ### Any engine: `exit N` in commands
 
 NT 4.0's `cmd.exe` ignores the number: `labctl run NAME "exit 3"` returns 0.
 Exit codes of programs come through.
+
+### Any engine: `xcopy` needs an input
+
+`xcopy` copies nothing and says nothing when it has no standard input. LabAgent
+gives commands an empty one (`NUL`) since 2026-12-28.
 
 ## Windows 2000
 
@@ -212,8 +303,8 @@ setup\NAME`), so a new machine needs nothing extra:
 Other things found on the way:
 
 - Windows 2000 doesn't switch QEMU's PC off: shutting down ends at "It is now
-  safe to turn off your computer". `labctl stop` waits out its timeout (120 s)
-  and then quits QEMU, which is safe at that point.
+  safe to turn off your computer". `labctl stop` quits QEMU when the disk has
+  been quiet for a while, which is safe at that point.
 
 - Windows 2000 has no `reg`, `sc`, `shutdown` or `powercfg`, so
   `setup/w2k/labsetup.cmd` imports `labsetup.reg` with `regedit /s` and starts
@@ -300,6 +391,9 @@ Other things found on the way:
 
 ### VirtualBox: boot freezes
 
-About one boot in eight freezes early, right after the Guest Additions video
-driver loads. `labctl savestate` retries by itself; after `start` without
-`--ready`, a `wait` that times out means: stop and start again.
+About one boot in eight froze early, right after the Guest Additions video
+driver loaded. Not seen since LabCtl uses the 16450 serial chip (see
+"startup freezes with the 16550A serial chip" under Windows NT 4.0): 45 of 45
+restarts were fine. If it comes back: `labctl savestate` retries by itself;
+after `start` without `--ready`, a `wait` that times out means stop and start
+again.

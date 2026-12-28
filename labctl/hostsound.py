@@ -1,13 +1,13 @@
 """hostsound - plays a stream of sound on this computer (Windows waveOut).
 
-Used by labview for a machine's sound. Standard library only (ctypes).
+Used by labviewer for a machine's sound. Standard library only (ctypes).
 """
 
 import ctypes
 import threading
 from ctypes import wintypes
 
-winmm = ctypes.WinDLL("winmm")      # OSError off Windows: labview then has no sound
+winmm = ctypes.WinDLL("winmm")      # OSError off Windows: labviewer then has no sound
 
 RATE, CHANNELS = 44100, 2           # 16-bit signed samples
 BYTES_PER_SECOND = RATE * CHANNELS * 2

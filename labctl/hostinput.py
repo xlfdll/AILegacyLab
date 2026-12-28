@@ -5,7 +5,7 @@ them to the given functions and keep them from Windows, so Alt+Tab or the
 Windows key go to the guest too. The host key, Right Ctrl, ends it. It also
 ends when another window comes to the front.
 
-Used by labview for QEMU machines; Python standard library only (ctypes).
+Used by labviewer for QEMU machines; Python standard library only (ctypes).
 """
 
 import ctypes

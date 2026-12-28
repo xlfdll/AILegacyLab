@@ -38,7 +38,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
-#define BANNER "labagent - Run Commands for the AI Legacy Lab Inside a Guest\r\n" \
+#define BANNER "LabAgent - Run Commands for the AI Legacy Lab Inside a Guest\r\n" \
                "Version 1.0\r\n" \
                "(C) 2026 Xlfdll Workstation\r\n"
 #define RUN_KEY   "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
@@ -253,8 +253,8 @@ static void tray_update(DWORD what)
     d.uID = 1;
     d.uFlags = NIF_ICON | NIF_TIP;
     d.hIcon = g_icons[g_tray_busy];
-    lstrcpyA(d.szTip, "labagent: ");
-    lstrcpynA(d.szTip + 10, g_tray_busy ? g_tip : "ready", 64 - 10);
+    lstrcpyA(d.szTip, "LabAgent: ");
+    lstrcpynA(d.szTip + 10, g_tray_busy ? g_tip : "Ready", 64 - 10);
     if (what == NIM_DELETE) { g_notify(NIM_DELETE, &d); return; }
     if (g_tray_shown && g_notify(NIM_MODIFY, &d)) return;
     g_tray_shown = g_notify(NIM_ADD, &d);
@@ -287,7 +287,7 @@ static DWORD WINAPI tray_thread(void *ready)
     g_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
     g_icons[0] = make_icon(0x00C000);
     g_icons[1] = make_icon(0xFFB000);
-    g_tray = CreateWindowA("labagent", "labagent", WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
+    g_tray = CreateWindowA("labagent", "LabAgent", WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
     SetEvent((HANDLE)ready);
     if (!g_tray) return 1;
     tray_update(NIM_ADD);
@@ -335,11 +335,11 @@ static void cmd_ping(void)
     if (gvx && gvx(&v)) {
         const char *platform = v.dwPlatformId == VER_PLATFORM_WIN32_NT ? "NT" :
                                v.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS ? "9x" : "Win32s";
-        send_line("OK labagent 1.0 %s %lu.%lu.%lu", platform, v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber & 0xFFFF);
+        send_line("OK LabAgent 1.0 %s %lu.%lu.%lu", platform, v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber & 0xFFFF);
     } else {
 #pragma warning(suppress: 4996)
         DWORD ver = GetVersion();
-        send_line("OK labagent 1.0 %s %lu.%lu.%lu", (ver & 0x80000000) ? "9x" : "NT", ver & 0xFF, (ver >> 8) & 0xFF, (ver >> 16) & 0x7FFF);
+        send_line("OK LabAgent 1.0 %s %lu.%lu.%lu", (ver & 0x80000000) ? "9x" : "NT", ver & 0xFF, (ver >> 8) & 0xFF, (ver >> 16) & 0x7FFF);
     }
 }
 
@@ -375,6 +375,7 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     char temp_dir[MAX_PATH], temp[MAX_PATH], *full = NULL;
     HANDLE job = NULL;
     int in_job = 0;
+    HANDLE in = INVALID_HANDLE_VALUE;
     SECURITY_ATTRIBUTES sa;
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
@@ -431,13 +432,17 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     si.wShowWindow = SW_HIDE;
     if (!dos_shell) {
         si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdInput = NULL;
+        /* An empty input: with no handle at all, xcopy quits silently and
+         * cmd's <NUL fails. */
+        in = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+        si.hStdInput = in != INVALID_HANDLE_VALUE ? in : NULL;
         si.hStdOutput = out;
         si.hStdError = out;
     }
     job = job_create();
     if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, job ? CREATE_SUSPENDED : 0, NULL, NULL, &si, &pi)) {
         send_error("cannot start");
+        if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
         if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
         if (rd != INVALID_HANDLE_VALUE) CloseHandle(rd);
         DeleteFileA(temp);
@@ -452,7 +457,8 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
         in_job = job_assign(job, pi.hProcess);
         ResumeThread(pi.hThread);
     }
-    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);    /* the child has its own copy */
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);      /* the child has its own copies */
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     while (!done) {
         r = WaitForSingleObject(pi.hProcess, 200);
         if (r == WAIT_OBJECT_0) done = 1;
@@ -594,7 +600,7 @@ static void say(const char *s)
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD done;
     if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s, (DWORD)lstrlenA(s), &done, NULL);
-    else MessageBoxA(NULL, s, "labagent", MB_OK);
+    else MessageBoxA(NULL, s, "LabAgent", MB_OK);
 }
 
 static int install(const char *port, int remove)
@@ -608,37 +614,39 @@ static int install(const char *port, int remove)
         if (remove) {
             WriteProfileStringA("windows", "run", "");
             if (!DeleteFileA(dest)) MoveFileExA(dest, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
-            say("labagent removed.\r\n");
+            say("LabAgent removed.\r\n");
             return 0;
         }
         GetModuleFileNameA(NULL, self, MAX_PATH);
-        if (lstrcmpiA(self, dest) != 0 && !CopyFileA(self, dest, FALSE)) { say("labagent: cannot copy to the Windows directory\r\n"); return 1; }
-        wsprintfA(value, "%s %s", dest, port);
+        if (lstrcmpiA(self, dest) != 0 && !CopyFileA(self, dest, FALSE)) { say("LabAgent: cannot copy to the Windows directory\r\n"); return 1; }
+        /* Every word on that line is a program of its own: no arguments. */
+        if (lstrcmpiA(port, "COM1")) { say("LabAgent: only COM1 can be used on Windows NT 3.x\r\n"); return 1; }
+        lstrcpyA(value, dest);
         WriteProfileStringA("windows", "run", value);
-        say("labagent installed: it starts with every logon (win.ini run=).\r\n");
+        say("LabAgent installed: it starts with every logon (win.ini run=).\r\n");
         return 0;
     }
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, RUN_KEY, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) {
-        say("labagent: cannot open the Run key (administrator needed?)\r\n");
+        say("LabAgent: cannot open the Run key (administrator needed?)\r\n");
         return 1;
     }
     if (remove) {
         RegDeleteValueA(k, "labagent");
         RegCloseKey(k);
         if (!DeleteFileA(dest)) MoveFileExA(dest, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);    /* not on Windows 9x */
-        say("labagent removed.\r\n");
+        say("LabAgent removed.\r\n");
         return 0;
     }
     GetModuleFileNameA(NULL, self, MAX_PATH);
     if (lstrcmpiA(self, dest) != 0 && !CopyFileA(self, dest, FALSE)) {
         RegCloseKey(k);
-        say("labagent: cannot copy to the Windows directory\r\n");
+        say("LabAgent: cannot copy to the Windows directory\r\n");
         return 1;
     }
     wsprintfA(value, "\"%s\" %s", dest, port);
     RegSetValueExA(k, "labagent", 0, REG_SZ, (const BYTE *)value, (DWORD)lstrlenA(value) + 1);
     RegCloseKey(k);
-    say("labagent installed: it starts with every logon.\r\n");
+    say("LabAgent installed: it starts with every logon.\r\n");
     return 0;
 }
 
@@ -649,6 +657,8 @@ void __cdecl start(void)
     char *cmd = GetCommandLineA(), arg1[32], arg2[32];
     HANDLE tray;
     const char *rest;
+    int tries, opened;
+    char dir[MAX_PATH];
     /* Skip the program name, quoted or not. */
     if (*cmd == '"') { cmd++; while (*cmd && *cmd != '"') cmd++; if (*cmd) cmd++; }
     else while (*cmd && *cmd != ' ') cmd++;
@@ -667,8 +677,18 @@ void __cdecl start(void)
         say(BANNER "\r\nusage: labagent [COMn] | /install [COMn] | /uninstall\r\n");
         ExitProcess(0);
     }
-    if (!port_open(arg1[0] ? arg1 : "COM1")) {
-        say("labagent: cannot open the serial port\r\n");
+    /* Windows NT starts its serial driver as an automatic service, which may
+     * be after the logon that starts this program: wait for the port. */
+    /* Off the setup floppy, which gets ejected, and no "no disk" boxes that
+     * wait for a click (programs it starts inherit both). */
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    if (GetWindowsDirectoryA(dir, sizeof(dir)) >= 3) {
+        dir[3] = 0;
+        SetCurrentDirectoryA(dir);
+    }
+    for (tries = 0; !(opened = port_open(arg1[0] ? arg1 : "COM1")) && tries < 60; tries++) Sleep(1000);
+    if (!opened) {
+        say("LabAgent: cannot open the serial port\r\n");
         ExitProcess(1);
     }
     tray = tray_start();

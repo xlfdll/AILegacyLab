@@ -5,10 +5,10 @@ and DOS) in virtual machines, under its own control. Each machine runs in
 QEMU (software emulation: slow, but records sound and emulates old sound
 cards) or VirtualBox (VT-x: many times faster, with saved running states).
 
-- **`labctl`** (host): creates, starts and stops machines, runs commands in
+- **LabCtl** (`labctl`, on the host): creates, starts and stops machines, runs commands in
   them, copies files, takes screenshots, presses keys and records sound.
-- **`labagent`** (guest): runs inside each machine and does what `labctl`
-  asks, over the guest's COM1. The guest needs no network.
+- **LabAgent** (`labagent.exe`, in the guest): runs inside each machine and
+  does what LabCtl asks, over the guest's COM1. The guest needs no network.
 
 The code lives here; the machines and everything they use live in the lab's
 data folder, which `AILAB_HOME` names (here `D:\Lab` as an example):
@@ -45,9 +45,10 @@ lab's machines never appear in, or change, your own VirtualBox setup.
 - Python 3.8 or later (standard library only). `labctl.cmd` uses the virtual
   environment in the data folder's `venv` folder if there is one (made with
   `uv venv %AILAB_HOME%\venv`), otherwise the `python` on the `PATH`.
-  Background scripts (labview, serialbridge) run with `pythonw`, without a
+  Background scripts (LabViewer, SerialBridge) run with `pythonw`, without a
   console window.
-- To build `labagent`: Visual C++ (x86).
+- To build LabAgent: Visual C++ (x86); for its DOS version, 16-bit Visual C++
+  1.52.
 - `AILAB_HOME`: the data folder. Required; `labctl init` creates its
   subfolders.
 - `AILAB_NAME_PREFIX` and `AILAB_WORKGROUP` (optional): new guests are named
@@ -58,14 +59,15 @@ Put these settings in a file named `.env` in the project folder (copy
 `.env.example`; git ignores `.env`). Environment variables with the same names
 win over the file.
 
-## labctl
+## LabCtl
 
 ```
 labctl init                         create the data folders, copy the guest tools to the share
 labctl profiles                     list the machine profiles
 labctl new NAME PROFILE [--engine vbox] [--disk-size SIZE] [--memory MB] [--encoding CODEPAGE]
                                     create a machine and its disk
-labctl prepare NAME --key KEY       write unattended-setup files (setup\NAME, for the setup floppy)
+labctl prepare NAME [--key KEY]     write unattended-setup files (setup\NAME, for the setup floppy;
+                                    the key only if the system's files need one)
 labctl prepare NAME --clean         remove them (they contain the key)
 labctl backup NAME                  compressed copy of a stopped machine's disk (backups\NAME.qcow2)
 labctl restore NAME [--from OTHER]  put the disk back from a backup
@@ -77,8 +79,8 @@ labctl start NAME [--keep] [--cd ISO] [--floppy IMG] [--floppy-write] [--no-shar
                   [--boot disk|cd|floppy] [--install] [--show] [--record WAV] [--ready]
 labctl savestate NAME [--timeout S] [--tries N] [--settle S]
                                     VirtualBox: boot and save it running, for start --ready
-labctl wait NAME [--timeout S]      wait until labagent answers
-labctl ping NAME [--timeout S]      ask labagent once
+labctl wait NAME [--timeout S]      wait until LabAgent answers
+labctl ping NAME [--timeout S]      ask LabAgent once
 labctl run NAME "COMMAND" [--timeout S]   run through the guest's shell, show output, return its exit code
                                     (no --timeout: no limit; commands up to 990 bytes, longer: script)
 labctl exec NAME "PROGRAM ARGS" [--timeout S]   the same without the shell (up to 4000 bytes)
@@ -102,7 +104,7 @@ discarded when the machine stops, so every test begins from the same state.
 `--keep` writes to the disk, for installing systems and setting them up.
 
 On VirtualBox, throwaway sessions use a snapshot (`lab-clean`) that `stop`
-restores. `labctl savestate NAME` boots the machine, waits for labagent and
+restores. `labctl savestate NAME` boots the machine, waits for LabAgent and
 saves the running machine as `lab-ready`; `start NAME --ready` resumes it in
 seconds and sets the guest's clock. Machines made before COM1 moved to a pipe
 are switched over when they start; their ready state needs `labctl savestate`
@@ -122,25 +124,27 @@ password, so nothing else should reach it.
 
 ### Watching the screen
 
-`labctl view NAME` opens **labview** (also on a stopped machine: it picks
-the machine up whenever it starts, and turns its status bar red and grays the picture out when it stops), a small window that shows the
-machine's screen. At first it sends no input, so it can stay open while
+`labctl view NAME` opens **LabViewer** (also on a stopped machine: it picks
+the machine up whenever it starts, and turns its status bar red and grays the
+picture out when it stops), a small window that shows the machine's screen and
+follows its size. At first it sends no input, so it can stay open while
 setups and tests run.
 
 Each machine has a tab, with a dot that is green while the machine runs, red
-when it has stopped and yellow while labview connects. `labctl view` adds its
-machines to the labview that is already open (`--new-window` opens another),
+when it has stopped and yellow while LabViewer connects. `labctl view` adds its
+machines to the LabViewer that is already open (`--new-window` opens another),
 and the + button lists the rest. Ctrl+Tab and Ctrl+Shift+Tab switch tabs;
 Ctrl+W, a tab's x or a middle click closes one. Only the tab in front is
 refreshed. Later `labctl view` commands reach the open window through a
-127.0.0.1 port, noted in `run\labview.port`.
+127.0.0.1 port, noted in `run\labviewer.port`.
 
 The speaker button (or Ctrl+M) plays the sound of the machine in front; it is
-off at first, and green while on. The sound comes over VNC, so it works for
-QEMU machines, not for VirtualBox ones.
+off at first, and green while on. QEMU sends the sound over VNC; VirtualBox
+plays it on the host, and the button switches its output (`audioout`).
 
 The keyboard button (or Ctrl+I) allows input to the machine in front; it is
-off at first, for each machine, and yellow while on.
+off at first, for each machine, and yellow while on. Both buttons are dimmed
+when they can't do anything: the machine is stopped, or has no sound here.
 
 - QEMU machines: click the picture to capture the keyboard and mouse. Every
   key goes to the guest, Alt+Tab and the Windows key too. Right Ctrl lets go
@@ -151,13 +155,13 @@ off at first, for each machine, and yellow while on.
 
 VirtualBox machines are shown live over VirtualBox's
 RDP server (127.0.0.1, port 3400 plus the machine's slot, no password):
-labview hosts Windows' own Remote Desktop control (mstscax.dll, through
+LabViewer hosts Windows' own Remote Desktop control (mstscax.dll, through
 ATL) with its window disabled, so no keys or clicks reach the guest. It asks
 for the guest's current screen size, because with Guest Additions the
 guest's screen follows the client's. Without RDP it falls back to a
 VirtualBox screenshot every second. `labctl view NAME --rdp` opens Remote
 Desktop Connection instead, which can send keys and clicks. Every QEMU machine has a VNC server on 127.0.0.1 (port 5900
-plus the machine's slot number); labview watches it live. Machines started
+plus the machine's slot number); LabViewer watches it live. Machines started
 before VNC was added get a screenshot every second instead. `labctl view
 NAME --vnc` opens an installed VNC viewer (RealVNC, TigerVNC or TightVNC)
 instead; that one can also send keys and clicks.
@@ -176,7 +180,7 @@ from the `xp` profile.
 |---|---|---|---|---|---|---|
 | `dos` | MS-DOS, Windows 3.x | 486 | 32 MB | 512 MB | VGA | SB16, AdLib |
 | `win9x` | Windows 95, 98, Me | Pentium | 128 MB | 2 GB | Cirrus | SB16, AdLib |
-| `nt3` | Windows NT 3.1, 3.5, 3.51 | 486 | 64 MB | 1 GB | Cirrus | SB16 |
+| `nt3` | Windows NT 3.1, 3.5, 3.51 | 486 | 64 MB | 1 GB | Cirrus (ISA) | SB16 (IRQ 7) |
 | `nt4` | Windows NT 4.0 | Pentium | 128 MB | 2 GB | Cirrus | SB16 (IRQ 7) |
 | `w2k` | Windows 2000 | 2 × Pentium III | 256 MB | 8 GB | Cirrus | SB16 |
 | `xp` | Windows XP, Server 2003 | Pentium III | 512 MB | 10 GB | Cirrus | AC97 |
@@ -185,16 +189,16 @@ from the `xp` profile.
 
 Every QEMU machine also has: an IDE disk, the share as a second IDE disk (left
 out while installing a system), a CD
-drive, COM1 (labagent) and no network. The sound cards are ones the systems
+drive, COM1 (LabAgent) and no network. The sound cards are ones the systems
 have drivers for out of the box.
 
 Problems of particular systems in QEMU or VirtualBox, and how the profiles and
 setup files work around them, are in [docs/vm-issues.md](docs/vm-issues.md).
 
-## labagent
+## LabAgent
 
-Built without the C runtime, with ANSI Win32 functions only, so one file runs
-on Windows NT 3.1 and later and on Windows 95 and later.
+The Windows version is built without the C runtime, with ANSI Win32 functions
+only, so one file runs on Windows NT 3.1 and later and on Windows 95 and later.
 
 ```
 labagent [COMn]            serve on the port (default COM1)
@@ -203,7 +207,15 @@ labagent /uninstall
 ```
 
 `/install` uses the `Run` key, or `win.ini`'s `run=` line on Windows NT 3.x.
-The guest has to log on automatically for the agent to start by itself.
+The guest has to log on automatically for the agent to start by itself; on
+Windows NT, `labset autologon Administrator` sets that up (blank password).
+
+The DOS version (`agent/dos`) is an ordinary program that AUTOEXEC.BAT starts
+last; Esc ends it. It runs one command at a time, of 115 characters at most,
+and can't stop one that takes too long. Programs return their exit code;
+commands that need COMMAND.COM (built-in ones, batch files, `|`, `<`, `>`)
+always return 0. `labctl launch NAME win` starts Windows 3.x, and the agent
+answers again when Windows ends.
 
 The protocol is described at the top of `agent/win32/labagent.c`.
 
@@ -212,6 +224,7 @@ The protocol is described at the top of `agent/win32/labagent.c`.
 ```
 agent\win32\build.cmd                  (x86 Visual C++ prompt) -> build\labagent.exe
 python -I tests\agent_pipe_test.py <full path of build\labagent.exe>
+agent\dos\build.bat                    (in a guest with Visual C++ 1.52) -> labagent.exe, kept in build\dos
 ```
 
 The test runs the agent on the host, serving a named pipe instead of a COM
@@ -219,19 +232,17 @@ port, and checks every command.
 
 ## Status
 
-- `labagent`: all commands pass the test on Windows 11, and it runs in the
-  Windows 2000 and XP guests. Shell commands can be up to 2000 characters
+- LabAgent: all commands pass the test on Windows 11, and it runs on Windows
+  NT 3.51, 4.0, 98, 2000, XP and XP x64; its DOS version on MS-DOS 6.22. Shell commands can be up to 2000 characters
   (`cmd.exe` on Windows NT 4.0 and 2000 takes 2047); use `labctl script` for
   longer ones.
 - `put` and `putdir` send files over 1 MB in 1 MB pieces and join them in the
   guest with `copy /b`: one 8 MB file sent whole once broke the connection
   for good (the agent stopped answering; `stop --force` was the way out).
-- labagent shows a tray icon (Windows 95 and NT 4.0 and later): green when
+- LabAgent shows a tray icon (Windows 95 and NT 4.0 and later): green when
   idle, amber while a command runs, with the command in its tooltip.
-- labagent's latest build (tray icon) is in the six machines of
-  the NT family, deployed 2026-12-28; `win98` has a later one that fixes shell
-  commands on Windows 9x. To
-  update a running guest's agent: `put` the new exe next to the old one as
+- LabAgent's latest build (waits for a late serial port, gives commands an
+  empty input) is in every Windows machine, deployed 2026-12-28. To update a running guest's agent: `put` the new exe next to the old one as
   `labagent.new`, `launch` a batch that retries `copy /y labagent.new
   labagent.exe` until it succeeds and then starts it, and send the agent
   `QUIT` (the copy succeeds once the old agent has exited; Windows 2000 has
@@ -246,26 +257,35 @@ port, and checks every command.
   `& if errorlevel 1 (echo FAILED) else (echo ok)`. A program that pops up an
   error box (for example running an x64 exe on 32-bit XP) blocks `run` until
   the box is closed: take a screenshot, then `key NAME ret`.
-- `labctl`: start, stop, screenshots, keys, typing and recording work (sound
+- LabCtl: start, stop, screenshots, keys, typing and recording work (sound
   recording checked on `xp` and `w2k`).
-- labview: live VNC mode and screenshot mode both checked.
+- `stop` on systems that can't switch the PC off (`stays_on` in the profile:
+  Windows NT 3.x, 4.0 and 2000 on QEMU) quits QEMU once the agent is gone and
+  the disk has been quiet for 15 seconds.
+- LabViewer: live VNC mode, RDP and screenshot mode checked; its sound button
+  checked on `xpvb` (silent when off, playing when on).
 - MS-DOS 6.22 with Windows 3.11 (QEMU, `dos`, for testing): installed by hand
   (see [docs/vm-issues.md](docs/vm-issues.md)). CD-ROM (E:), mouse and SB16
   (A220 I5 D1 H5) set up, 613 KB free for programs; type `win` for Windows.
-  Windows' startup sound recorded, backed up. There is no agent for DOS: use
-  `key`, `type` and `screen`, and pass files in through the share disk (D:),
-  which is read when the machine starts. Exit Windows before `stop --force`.
+  Windows' startup sound recorded, agent checked, backed up. The agent leaves
+  520 KB for programs; Esc gives the DOS prompt with all of it. While Windows
+  runs, use `key`, `type` and `screen`. Exit Windows before `stop`. `stop`
+  writes the disk cache and switches the PC off (APM).
 - Windows 98 Second Edition (QEMU, `win98`, for testing): installed mostly
   unattended (see [docs/vm-issues.md](docs/vm-issues.md)), agent checked,
   logs on by itself, 800x600 in 16-bit color, SB16 sound recorded, backed up.
+- Windows NT 3.51 Workstation (QEMU, `nt351`, for testing): installed by hand
+  (see [docs/vm-issues.md](docs/vm-issues.md)), no service pack, agent checked,
+  automatic logon, 800x600 in 16-bit color, SB16 sound (test tone recorded
+  clean), backed up. Its display mode changes only in Control Panel.
 - Windows NT 4.0 Workstation SP6a (QEMU, `nt4`, for testing): installed by
   hand (about 10 minutes of setup; see [docs/vm-issues.md](docs/vm-issues.md)),
   SP6a with high encryption and the Security Rollup Package (Q299444), agent
   checked, automatic logon, 800x600 in 16-bit color, SB16 sound (test tone
   recorded clean), backed up.
 - Windows NT 4.0 Workstation SP6a (VirtualBox, `nt4vb`, for development): a
-  clone of `nt4`, with 800x600 in 16 colors (VirtualBox has no display driver
-  for it here), no sound, Internet Explorer 4.01 SP1 (Visual C++ 6.0 requires
+  clone of `nt4`, with 1024x768 (the display driver from the Guest
+  Additions), no sound, Internet Explorer 4.01 SP1 (Visual C++ 6.0 requires
   it), ready state saved, backed up.
 - `nt4vb` toolchain: Visual C++ 6.0 Professional with Visual Studio 6.0 SP6
   (compiler 12.00.8804, x86), in `C:\Program Files\Microsoft Visual Studio`.
@@ -273,6 +293,12 @@ port, and checks every command.
   Studio\VC98\Bin\VCVARS32.BAT"`. Checked with an STL console program and an
   MFC program. No MSDN Library, no Processor Pack (SP6 removes it; it
   officially needs SP5).
+- `nt4vb` toolchain, 16-bit: Visual C++ 1.52c (compiler 8.00c) in `C:\VC152`,
+  copied from the disc's installed tree (`BIN`, `INCLUDE`, `LIB`, `MFC`,
+  `SOURCE`, `REDIST`), so nothing in Windows changed. Set up a prompt with
+  `call C:\VC152\vc152env.bat`. Compile with `cl /c` and run `link`
+  separately: `cl` can't start it in NT's DOS emulation. A DOS program and a
+  Windows 3.1 program built with it ran on `dos`; Visual C++ 6.0 still builds.
 - Windows XP (QEMU, `xp`): installed unattended, agent checked, sound working, backed up.
 - Windows XP Professional x64 SP2 (QEMU, `xp64`, for testing 64-bit
   programs): installed unattended (about 20 minutes), agent checked, 1024x768,
@@ -287,9 +313,9 @@ port, and checks every command.
   (`start --record`).
 - Windows XP (VirtualBox, `xpvb`, for development): installed unattended
   (about 6 minutes), Guest Additions 7.2.24 installed (1024x768, 32-bit
-  color; XP's own display check accepted with labclick), balloon tips off,
-  ready state saved, backed up. Some boots freeze early: see
-  [docs/vm-issues.md](docs/vm-issues.md).
+  color; XP's own display check accepted with LabClick), balloon tips off,
+  ready state saved, backed up. Its early boot freezes are gone with the
+  16450 serial chip: see [docs/vm-issues.md](docs/vm-issues.md).
 - `xpvb` toolchain: Visual C++ 2008 SP1 compilers (15.00.30729.01; x86, and
   x64 cross) in `C:\VC9`, with the Windows SDK 7.0 (headers, libraries,
   `rc`, `mt`) in `C:\Program Files\Microsoft SDKs\Windows\v7.0`. Set up a
@@ -314,20 +340,22 @@ port, and checks every command.
 |---|---|
 | `labctl.cmd`, `labctl/labctl.py` | The host tool. |
 | `labctl/vbox.py` | The VirtualBox engine (VBoxManage, snapshots, keys, floppy images). |
-| `labctl/serialbridge.py` | Relays a VirtualBox machine's COM1 (a named pipe) to labctl on 127.0.0.1, for the whole run. |
-| `labctl/labview.py` | The screen viewer (tkinter). |
-| `labctl/hostsound.py` | Plays a machine's sound on the host for labview (waveOut, ctypes). |
-| `labctl/hostinput.py` | labview's keyboard and mouse capture for QEMU machines (low-level hooks, ctypes). |
-| `labctl/rdpview.py` | labview's RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
+| `labctl/serialbridge.py` | Relays a VirtualBox machine's COM1 (a named pipe) to LabCtl on 127.0.0.1, for the whole run. |
+| `labctl/labviewer.py` | The screen viewer (tkinter). |
+| `labctl/hostsound.py` | Plays a QEMU machine's sound on the host for LabViewer (waveOut, ctypes). |
+| `labctl/hostinput.py` | LabViewer's keyboard and mouse capture for QEMU machines (low-level hooks, ctypes). |
+| `labctl/rdpview.py` | LabViewer's RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
 | `agent/win32/labclick.c` | Guest tool: moves the mouse and clicks (`labctl click`), for dialogs the keyboard can't reach. XP setup puts it in the Windows folder. |
 | `agent/win32/labdrv.c` | Guest tool: installs a driver (.inf) for a device without the wizard (Windows 2000 and later). |
-| `agent/win32/labset.c` | Guest tool: sets the display mode (`labset display 1024 768 16`), the sound volume (`labset volume 100`), the computer name (`labset name NAME`, which keeps automatic logon working) and the workgroup (`labset workgroup NAME`) without dialogs; `labset info` shows the last two. Run it with `labctl run`. |
+| `agent/win32/labset.c` | Guest tool: sets the display mode (`labset display 1024 768 16`), the sound volume (`labset volume 100`), the computer name (`labset name NAME`, which keeps automatic logon working), the workgroup (`labset workgroup NAME`) and automatic logon (`labset autologon USER`) without dialogs; `labset info` shows the name and workgroup. Run it with `labctl run`. |
 | `setup/xp/` | Unattended setup of Windows XP, 32-bit and x64: answer file and first-logon script. |
 | `setup/dos/` | CONFIG.SYS and AUTOEXEC.BAT for MS-DOS 6.22. |
 | `setup/win9x/` | Unattended setup of Windows 98: `msbatch.inf`, first-start script and registry settings. |
+| `setup/nt3/` | Windows NT 3.51: first-logon script (setup itself is done by hand). |
 | `setup/nt4/` | Windows NT 4.0: first-logon script and registry settings (setup itself is done by hand). |
 | `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script, its registry settings, and `labautologon.reg` (imported at every logon). |
 | `docs/vm-issues.md` | Problems of particular systems in QEMU and VirtualBox, and their workarounds. |
-| `agent/win32/labagent.c`, `build.cmd` | The guest agent. |
+| `agent/win32/labagent.c`, `build.cmd` | The guest agent for Windows. |
+| `agent/dos/labagent.c`, `build.bat` | The guest agent for DOS. |
 | `tools/setpever.c` | Marks built files as needing Windows NT 3.10 (as in ECWToolkit). |
 | `tests/agent_pipe_test.py` | Tests the agent on the host. |

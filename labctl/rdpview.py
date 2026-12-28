@@ -183,7 +183,7 @@ class RdpView:
         r.put("ColorDepth", 32)
         adv = r.get("AdvancedSettings2")
         adv.put("RDPPort", port)
-        adv.put("SmartSizing", True)                # scales to the window (labview's 0.5x zoom)
+        adv.put("SmartSizing", True)                # scales to the window (labviewer's 0.5x zoom)
         for name, value in (("DisplayConnectionBar", False), ("AuthenticationLevel", 0), ("EnableCredSspSupport", True),
                             ("RedirectDrives", False), ("RedirectPrinters", False), ("RedirectClipboard", False),
                             ("AudioRedirectionMode", 2), ("GrabFocusOnConnect", False)):

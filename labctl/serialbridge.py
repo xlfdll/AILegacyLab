@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-BANNER = ("serialbridge - Relay a VirtualBox Machine's Serial Port to labctl\n"
+BANNER = ("SerialBridge - Relay a VirtualBox Machine's Serial Port to LabCtl\n"
           "Version 1.0\n"
           "(C) 2026 Xlfdll Workstation")
 WRITE_TIMEOUT = 2

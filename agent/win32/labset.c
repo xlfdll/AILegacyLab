@@ -1,21 +1,24 @@
 /*
  * labset - changes guest settings that otherwise take a dialog: the display
- * mode, the sound volume, the computer name and the workgroup. Run it through labagent (which runs in the
- * logged-on desktop). Built without the C runtime, like labagent.
+ * mode, the sound volume, the computer name, the workgroup and automatic logon.
+ * Run it through LabAgent (which runs in the logged-on desktop). Built without
+ * the C runtime, like LabAgent.
  *
  *   labset display WIDTH HEIGHT [BITS]   set and save the display mode
  *   labset volume PERCENT                set the speaker (master), wave and
  *                                        synth volumes of every mixer
  *   labset name NAME                     set the computer name (after a restart)
  *   labset workgroup NAME                set the workgroup (after a restart)
- *   labset info                          show both, as saved
+ *   labset autologon USER                Windows NT: log USER on automatically
+ *                                        (blank password), at every start
+ *   labset info                          show the name and workgroup, as saved
  *
  * Exit code: 0 done, 1 failed, 2 usage.
  */
 #include <windows.h>
 #include <mmsystem.h>
 
-#define BANNER "labset - Change Display, Sound and Name Settings Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
+#define BANNER "LabSet - Change Display, Sound, Name and Logon Settings Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
 
 static void out(const char *s)
 {
@@ -68,6 +71,13 @@ static int set_display(int w, int h, int bits)
     DEVMODEA dm;
     LONG r;
     char msg[96];
+    /* Looked up, so that LabSet also starts where it doesn't exist. */
+    typedef LONG (WINAPI *ChangeFn)(DEVMODEA *, DWORD);
+    ChangeFn change = (ChangeFn)GetProcAddress(GetModuleHandleA("user32.dll"), "ChangeDisplaySettingsA");
+    if (!change) {
+        out("LabSet: this Windows changes the display mode only in Control Panel\r\n");
+        return 1;
+    }
     zero(&dm, sizeof(dm));
     dm.dmSize = sizeof(dm);
     dm.dmPelsWidth = (DWORD)w;
@@ -77,16 +87,16 @@ static int set_display(int w, int h, int bits)
         dm.dmBitsPerPel = (DWORD)bits;
         dm.dmFields |= DM_BITSPERPEL;
     }
-    r = ChangeDisplaySettingsA(&dm, CDS_TEST);
+    r = change(&dm, CDS_TEST);
     if (r == DISP_CHANGE_SUCCESSFUL)
-        r = ChangeDisplaySettingsA(&dm, CDS_UPDATEREGISTRY);
+        r = change(&dm, CDS_UPDATEREGISTRY);
     if (r != DISP_CHANGE_SUCCESSFUL && r != DISP_CHANGE_RESTART) {
-        wsprintfA(msg, "labset: the display driver refused the mode (%ld)\r\n", r);
+        wsprintfA(msg, "LabSet: the display driver refused the mode (%ld)\r\n", r);
         out(msg);
         return 1;
     }
     if (r == DISP_CHANGE_RESTART)
-        out("labset: saved; Windows applies it after a restart\r\n");
+        out("LabSet: saved; Windows applies it after a restart\r\n");
     return 0;
 }
 
@@ -148,10 +158,10 @@ static int set_volume(int percent)
         }
     }
     if (!changed) {
-        out("labset: no mixer volume control found\r\n");
+        out("LabSet: no mixer volume control found\r\n");
         return 1;
     }
-    wsprintfA(msg, "labset: %d volume controls set\r\n", changed);
+    wsprintfA(msg, "LabSet: %d volume controls set\r\n", changed);
     out(msg);
     return 0;
 }
@@ -256,16 +266,16 @@ static int set_workgroup(const char *name)
     if (is_win9x()) {
         if (net9x_value("Workgroup", NULL, 0, name))
             return 0;
-        out("labset: networking isn't installed, so there is no workgroup\r\n");
+        out("LabSet: networking isn't installed, so there is no workgroup\r\n");
         return 1;
     }
     if (get_workgroup(old, sizeof(old), &member) && member) {
-        out("labset: this machine is in a domain; not changed\r\n");
+        out("LabSet: this machine is in a domain; not changed\r\n");
         return 1;
     }
     h = open_lsa(LSA_VIEW | LSA_TRUST_ADMIN);
     if (!h || !set) {
-        out("labset: can't open the security policy\r\n");
+        out("LabSet: can't open the security policy\r\n");
         return 1;
     }
     n = MultiByteToWideChar(CP_ACP, 0, name, -1, w, 32);
@@ -276,7 +286,7 @@ static int set_workgroup(const char *name)
     r = set(h, PRIMARY_DOMAIN_CLASS, &d);
     done(h);
     if (r < 0) {
-        wsprintfA(msg, "labset: the workgroup was refused (0x%08lX)\r\n", r);
+        wsprintfA(msg, "LabSet: the workgroup was refused (0x%08lX)\r\n", r);
         out(msg);
         return 1;
     }
@@ -323,7 +333,7 @@ static int set_name(const char *name)
         old[0] = 0;
     ok = set_ex ? set_ex(5 /* ComputerNamePhysicalDnsHostname */, name) : SetComputerNameA(name);
     if (!ok) {
-        wsprintfA(msg, "labset: the name was refused (error %lu)\r\n", GetLastError());
+        wsprintfA(msg, "LabSet: the name was refused (error %lu)\r\n", GetLastError());
         out(msg);
         return 1;
     }
@@ -343,6 +353,63 @@ static int set_name(const char *name)
         RegCloseKey(key);
     }
     return 0;
+}
+
+/* Windows NT takes a blank password for none and turns automatic logon off
+ * after each one, so this also runs again at every logon: from win.ini's
+ * load= line on NT 3.x, from the Run key on later versions. */
+static int set_autologon(const char *user)
+{
+    HKEY key;
+    char name[64], self[MAX_PATH], line[MAX_PATH + 48];
+    LONG r;
+#pragma warning(suppress: 4996)
+    int old_nt = LOBYTE(LOWORD(GetVersion())) < 4;
+    if (is_win9x()) {
+        out("LabSet: autologon is for Windows NT\r\n");
+        return 1;
+    }
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0,
+                      KEY_READ | KEY_WRITE, &key) != ERROR_SUCCESS) {
+        out("LabSet: can't open the Winlogon key (administrator needed?)\r\n");
+        return 1;
+    }
+    r = RegSetValueExA(key, "AutoAdminLogon", 0, REG_SZ, (const BYTE *)"1", 2);
+    r |= RegSetValueExA(key, "DefaultUserName", 0, REG_SZ, (const BYTE *)user, (DWORD)lstrlenA(user) + 1);
+    r |= RegSetValueExA(key, "DefaultPassword", 0, REG_SZ, (const BYTE *)"", 1);
+    if (saved_name(name, sizeof(name)))
+        r |= RegSetValueExA(key, "DefaultDomainName", 0, REG_SZ, (const BYTE *)name, (DWORD)lstrlenA(name) + 1);
+    RegCloseKey(key);
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    wsprintfA(line, "%s autologon %s", self, user);
+    if (old_nt) {
+        /* Every word on the load= line is a program of its own, so the
+         * command goes into a script. */
+        char script[MAX_PATH];
+        DWORD n;
+        HANDLE f;
+        GetWindowsDirectoryA(script, MAX_PATH);
+        lstrcatA(script, "\\labauto.cmd");
+        f = CreateFileA(script, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE)
+            r = 1;
+        else {
+            r |= !WriteFile(f, "@", 1, &n, NULL);
+            r |= !WriteFile(f, line, (DWORD)lstrlenA(line), &n, NULL);
+            r |= !WriteFile(f, "\r\n", 2, &n, NULL);
+            CloseHandle(f);
+        }
+        r |= !WriteProfileStringA("windows", "load", script);
+    }
+    else if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, NULL, 0,
+                             KEY_WRITE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        r |= RegSetValueExA(key, "labautologon", 0, REG_SZ, (const BYTE *)line, (DWORD)lstrlenA(line) + 1);
+        RegCloseKey(key);
+    } else
+        r = 1;
+    if (r)
+        out("LabSet: couldn't save all settings\r\n");
+    return r != 0;
 }
 
 static int show_info(void)
@@ -404,12 +471,18 @@ static int run(void)
         CharUpperA(word);
         return a ? set_name(word) : set_workgroup(word);
     }
+    if (!lstrcmpiA(word, "autologon")) {
+        next_word(p, word, sizeof(word));
+        if (!word[0])
+            goto usage;
+        return set_autologon(word);
+    }
     if (!lstrcmpiA(word, "info"))
         return show_info();
 
 usage:
     out(BANNER "\r\nUsage: labset display WIDTH HEIGHT [BITS]\r\n       labset volume PERCENT\r\n"
-        "       labset name NAME\r\n       labset workgroup NAME\r\n       labset info\r\n"
+        "       labset name NAME\r\n       labset workgroup NAME\r\n       labset autologon USER\r\n       labset info\r\n"
         "NAME: letters, digits and hyphens, at most 15. Restart to apply it.\r\n");
     return 2;
 }

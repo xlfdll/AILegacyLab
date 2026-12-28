@@ -10,7 +10,7 @@
  */
 #include <windows.h>
 
-#define BANNER "labdrv - Install Drivers for Devices Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
+#define BANNER "LabDrv - Install Drivers for Devices Inside a Guest\r\nVersion 1.0\r\n(C) 2026 Xlfdll Workstation\r\n"
 
 typedef BOOL (WINAPI *update_fn)(HWND, LPCSTR, LPCSTR, DWORD, PBOOL);
 
@@ -30,7 +30,7 @@ static void say_error(const char *what, DWORD code)
     char msg[512];
     if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, msg, sizeof(msg), NULL))
         wsprintfA(msg, "error 0x%08lX\r\n", code);
-    out("labdrv: %s: %s", what, msg);
+    out("LabDrv: %s: %s", what, msg);
 }
 
 /* Splits the command line into at most 3 words (quotes allowed). */
@@ -73,14 +73,14 @@ void start(void)
     m = LoadLibraryA("newdev.dll");
     update = m ? (update_fn)GetProcAddress(m, "UpdateDriverForPlugAndPlayDevicesA") : NULL;
     if (!update) {
-        out("labdrv: this Windows has no UpdateDriverForPlugAndPlayDevices (it needs Windows 2000 or later)\r\n");
+        out("LabDrv: this Windows has no UpdateDriverForPlugAndPlayDevices (it needs Windows 2000 or later)\r\n");
         ExitProcess(1);
     }
     out("Installing %s for %s...\r\n", full, argv[1]);
     if (!update(NULL, argv[1], full, 1 /* INSTALLFLAG_FORCE */, &reboot)) {
         DWORD e = GetLastError();
         if (e == 0xE000020B)    /* ERROR_NO_SUCH_DEVINST */
-            out("labdrv: no device with hardware ID %s is present\r\n", argv[1]);
+            out("LabDrv: no device with hardware ID %s is present\r\n", argv[1]);
         else
             say_error("install", e);
         ExitProcess(1);

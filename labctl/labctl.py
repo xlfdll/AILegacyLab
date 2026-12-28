@@ -53,7 +53,7 @@ load_env_file()     # before vbox reads AILAB_VBOX
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vbox     # noqa: E402  (VirtualBox engine)
 
-BANNER = ("labctl - Control the AI Legacy Lab Virtual Machines\n"
+BANNER = ("LabCtl - Control the AI Legacy Lab Virtual Machines\n"
           "Version 1.0\n"
           "(C) 2026 Xlfdll Workstation")
 
@@ -70,16 +70,21 @@ PROFILES = {
                    note="MS-DOS, Windows 3.x"),
     "win9x":  dict(cpu="pentium", memory=128, vga="cirrus", sound=["sb16", "adlib"], disk="2G",
                    note="Windows 95, 98, Me"),
-    "nt3":    dict(cpu="486", memory=64, vga="cirrus", sound=["sb16"], disk="1G",
+    # stays_on: Windows can't switch the PC off after shutting down.
+    # isa-cirrus-vga: a GD5430; NT 3.51's driver doesn't know -vga cirrus (GD5446).
+    # chs: QEMU guesses a disk's BIOS geometry at every start, and differently
+    # once it has a partition; NT 3.51 then stops with "A disk read error".
+    "nt3":    dict(stays_on=True, cpu="486", memory=64, vga="none", extra=["-device", "isa-cirrus-vga"],
+                   sound=["sb16,irq=7"], disk="1G", chs="lba",
                    note="Windows NT 3.1, 3.5, 3.51"),
     # IRQ 7: the BIOS table NT reads (MPS) keeps IRQ 5 for PCI, so an SB16 there gets none.
     # boot_once: its CD boots without asking for a key, so after the first
     # restart setup has to go on from the disk.
-    "nt4":    dict(cpu="pentium", memory=128, vga="cirrus", sound=["sb16,irq=7"], disk="2G",
+    "nt4":    dict(stays_on=True, cpu="pentium", memory=128, vga="cirrus", sound=["sb16,irq=7"], disk="2G",
                    boot_once=True, note="Windows NT 4.0"),
     # Windows 2000: 2 CPUs, or GUI setup restarts itself at the DTC step (a race; see
     # the README), and QEMU's disk-full workaround while installing.
-    "w2k":    dict(cpu="pentium3", memory=256, vga="cirrus", sound=["sb16"], disk="8G",
+    "w2k":    dict(stays_on=True, cpu="pentium3", memory=256, vga="cirrus", sound=["sb16"], disk="8G",
                    smp=2, install_extra=["-win2k-hack"], note="Windows 2000"),
     "xp":     dict(cpu="pentium3", memory=512, vga="cirrus", sound=["AC97"], disk="10G",
                    note="Windows XP, Server 2003"),
@@ -98,7 +103,7 @@ VBOX_OSTYPE = {"dos": "DOS", "win9x": "Windows98", "nt3": "WindowsNT3x", "nt4": 
 
 
 # Guest tools built in build\ (agent\win32\build.cmd), copied to the share by init.
-GUEST_TOOLS = ("labagent.exe", "labdrv.exe", "labclick.exe", "labset.exe")
+GUEST_TOOLS = ("labagent.exe", "labdrv.exe", "labclick.exe", "labset.exe", os.path.join("dos", "labagent.exe"))
 
 
 class LabError(Exception):
@@ -165,13 +170,13 @@ def save_json(file, data):
         f.write("\n")
 
 
-WATCH_ONLY = False      # labview sets this: it must not clean up after a machine (see run_state)
+WATCH_ONLY = False      # labviewer sets this: it must not clean up after a machine (see run_state)
 
 
 def run_state(name):
     """The running machine's state, or None. Finding that a machine has shut
     down by itself, it cleans up: the run file, and a VirtualBox machine's
-    throwaway changes. Not in labview, which polls all the time and would do
+    throwaway changes. Not in labviewer, which polls all the time and would do
     it at the same moment as labctl stop (restoring a snapshot twice fails)."""
     try:
         with open(path("run", name + ".json"), encoding="utf-8") as f:
@@ -212,7 +217,7 @@ def pid_alive(pid, started=None):
             k32.CloseHandle(ctypes.c_void_p(h))
     if os.name == "nt":
         # Asked of Windows directly: starting tasklist would flash a console
-        # window when called from labview (pythonw).
+        # window when called from labviewer (pythonw).
         import ctypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.restype = ctypes.c_void_p
@@ -344,7 +349,9 @@ def put_file(a, m, data, remote):
     if len(data) <= PUT_SPLIT:
         return agent_put(a, data, remote)
     path = remote.replace("/", "\\")
-    part = path + ".part"
+    part, q = path + ".part", '"'
+    if m["profile"] == "dos":                   # 8.3 names, and no quotes in COPY
+        part, q = path[:max(path.rfind("\\"), path.rfind(":")) + 1] + "LABPART.$$$", ""
     r = agent_put(a, data[:PUT_SPLIT], path)
     for i in range(PUT_SPLIT, len(data), PUT_SPLIT):
         if r != "OK":
@@ -352,11 +359,11 @@ def put_file(a, m, data, remote):
         r = agent_put(a, data[i:i + PUT_SPLIT], part)
         if r != "OK":
             return r
-        code = agent_shell_quiet(a, m, f'copy /b "{path}"+"{part}" "{path}" >nul')
+        code = agent_shell_quiet(a, m, f'copy /b {q}{path}{q}+{q}{part}{q} {q}{path}{q} >nul')
         if code != 0:
-            agent_shell_quiet(a, m, f'del "{part}"')
+            agent_shell_quiet(a, m, f'del {q}{part}{q}')
             return f"ERR joining the pieces of {path} failed (copy /b exit code {code})"
-    agent_shell_quiet(a, m, f'del "{part}"')
+    agent_shell_quiet(a, m, f'del {q}{part}{q}')
     return r
 
 
@@ -379,7 +386,7 @@ def ping(name, timeout=3):
                 line = a.line()
             except (OSError, socket.timeout):
                 return None
-            if line.startswith("OK labagent"):
+            if line.lower().startswith("ok labagent"):      # older agents: lowercase
                 return line[3:]
         return None
     finally:
@@ -431,6 +438,7 @@ def cmd_init(args):
     for exe in GUEST_TOOLS:
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", exe)
         if os.path.exists(src):
+            os.makedirs(os.path.dirname(path("share", exe)), exist_ok=True)
             shutil.copyfile(src, path("share", exe))
             print(f"Copied {exe} to {path('share')}.")
     print(f"Lab folders are ready in {HOME}.")
@@ -470,7 +478,8 @@ def cmd_new(args):
         subprocess.run([qemu_tool("qemu-img"),
                         "create", "-q", "-f", "qcow2", disk, size], check=True)
     m = dict(name=args.name, profile=args.profile, slot=slot, cpu=p["cpu"], memory=args.memory or p["memory"],
-             vga=p["vga"], sound=p["sound"], disk=disk, share=True, encoding=args.encoding, extra=[])
+             vga=p["vga"], sound=p["sound"], disk=disk, share=True, encoding=args.encoding,
+             extra=list(p.get("extra", [])))
     for k in ("smp", "system"):
         if p.get(k):
             m[k] = p[k]
@@ -494,14 +503,17 @@ def cmd_prepare(args):
     src = os.path.join(SETUP_TEMPLATES, PROFILES[m["profile"]].get("setup", m["profile"]))
     if not os.path.isdir(src):
         raise LabError(f"no setup files for the {m['profile']} profile yet")
-    if not args.key:
-        raise LabError("--key is needed")
-    os.makedirs(out, exist_ok=True)
-    values = {"{PRODUCT_KEY}": args.key, "{COMPUTER_NAME}": (args.computer_name or NAME_PREFIX + args.name).upper()[:15],
-              "{WORKGROUP}": WORKGROUP}
+    templates = {}
     for f in os.listdir(src):
         with open(os.path.join(src, f), "rb") as h:
-            data = h.read()
+            templates[f] = h.read()
+    needs_key = any(b"{PRODUCT_KEY}" in data for data in templates.values())
+    if needs_key and not args.key:
+        raise LabError("--key is needed")
+    os.makedirs(out, exist_ok=True)
+    values = {"{PRODUCT_KEY}": args.key or "", "{COMPUTER_NAME}": (args.computer_name or NAME_PREFIX + args.name).upper()[:15],
+              "{WORKGROUP}": WORKGROUP}
+    for f, data in templates.items():
         for k, v in values.items():
             data = data.replace(k.encode(), v.encode("latin-1"))
         with open(os.path.join(out, f), "wb") as h:
@@ -509,7 +521,7 @@ def cmd_prepare(args):
     import shutil
     for exe in ("labagent.exe", "labclick.exe", "labset.exe"):
         shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", exe), os.path.join(out, exe))
-    print(f"Setup files are in {out} (they contain the product key: remove them with --clean after setup).")
+    print(f"Setup files are in {out}" + (" (they contain the product key: remove them with --clean after setup)." if needs_key else "."))
 
 
 def qemu_img(*args):
@@ -609,7 +621,7 @@ def cmd_clone(args):
     m.update(name=args.name, slot=slot, disk=disk, backing=src)
     if m.pop("engine", None) == "vbox":           # a VirtualBox backup: QEMU's hardware from the profile
         p = PROFILES[m["profile"]]
-        m.update(cpu=p["cpu"], vga=p["vga"], sound=p["sound"], share=True, extra=[])
+        m.update(cpu=p["cpu"], vga=p["vga"], sound=p["sound"], share=True, extra=list(p.get("extra", [])))
         for k in ("smp", "system"):
             if p.get(k):
                 m[k] = p[k]
@@ -759,7 +771,7 @@ def sync_clock(name):
         finally:
             a.close()
     except (OSError, LabError):
-        print("labctl: couldn't set the guest's clock", file=sys.stderr)
+        print("LabCtl: couldn't set the guest's clock", file=sys.stderr)
 
 
 def power_off_vbox(name, m):
@@ -806,7 +818,7 @@ def cmd_savestate(args):
         if saved:
             break
         # XP sometimes freezes early in boot under VirtualBox; another boot works.
-        print(f"labctl: the agent in {args.name} did not answer within {args.timeout} s "
+        print(f"LabCtl: the agent in {args.name} did not answer within {args.timeout} s "
               f"(try {attempt} of {args.tries})", file=sys.stderr)
     else:
         raise LabError(f"{args.name} did not finish booting in {args.tries} tries")
@@ -824,11 +836,13 @@ def cmd_start(args):
     qmp_port = BASE_PORT + 10 * m["slot"]
     serial_port = qmp_port + 1
     exe = qemu_tool("qemu-system-" + m.get("system", "i386") + ("w" if args.show and os.name == "nt" else ""))
+    chs = PROFILES[m["profile"]].get("chs")
     q = [exe, "-name", m["name"], "-machine", "pc", "-cpu", m["cpu"], "-m", str(m["memory"]),
          "-rtc", "base=localtime", "-nic", "none", "-vga", m["vga"],
          # Throwaway unless --keep: changes go to a temporary overlay (only on
          # this disk: QEMU's global -snapshot refuses read-only drives).
-         "-drive", f"file={qopt(m['disk'])},if=ide,index=0,media=disk,format=qcow2" + ("" if args.keep else ",snapshot=on"),
+         "-drive", f"file={qopt(m['disk'])},if=none,id=hd0,format=qcow2" + ("" if args.keep else ",snapshot=on"),
+         "-device", "ide-hd,drive=hd0,bus=ide.0,unit=0" + (f",bios-chs-trans={chs}" if chs else ""),
          "-audiodev", (f"wav,id=snd,path={qopt(os.path.abspath(args.record))}" if args.record else
                        f"{'dsound' if args.show and os.name == 'nt' else 'none'},id=snd"),
          "-qmp", f"tcp:127.0.0.1:{qmp_port},server=on,wait=off",
@@ -858,6 +872,8 @@ def cmd_start(args):
             q += ["-drive", f"id=fd0,if=floppy,index=0,format=raw,file=fat:floppy:{qopt(fd)},snapshot=on"]
         else:
             q += ["-drive", f"id=fd0,if=floppy,index=0,format=raw,file={qopt(fd)}" + ("" if args.floppy_write else ",readonly=on")]
+    else:
+        q += ["-drive", "id=fd0,if=floppy,index=0"]     # empty, for `labctl media --floppy`
     boot = {"disk": "c", "cd": "d", "floppy": "a"}[args.boot or ("cd" if args.cd and args.keep and args.install else "disk")]
     once = installing and boot == "d" and PROFILES.get(m["profile"], {}).get("boot_once")
     q += ["-boot", "order=c,once=d" if once else f"order={boot}"]
@@ -1076,9 +1092,9 @@ def cmd_get(args):
 
 
 def cmd_view(args):
-    """Opens labview (a view-only window with a tab for each machine; an open
+    """Opens labviewer (a view-only window with a tab for each machine; an open
     one gets the new tabs), or with --vnc, an installed VNC viewer (which can
-    also send keys and clicks). labview also works on a stopped machine: it
+    also send keys and clicks). labviewer also works on a stopped machine: it
     shows it once it starts."""
     machines = [load_machine(n) for n in args.names]
     m, args.name = machines[0], args.names[0]
@@ -1113,7 +1129,7 @@ def cmd_view(args):
         return
     here = os.path.dirname(os.path.abspath(__file__))
     py, flags = background_python()
-    subprocess.Popen([py, "-I", os.path.join(here, "labview.py"), *args.names, "--interval", str(args.interval),
+    subprocess.Popen([py, "-I", os.path.join(here, "labviewer.py"), *args.names, "--interval", str(args.interval),
                       "--zoom", str(args.zoom)] + (["--new-window"] if args.new_window else []),
                      close_fds=True, creationflags=flags)
     for name in args.names:
@@ -1122,7 +1138,7 @@ def cmd_view(args):
             how = "live over RDP" if vbox.info(path, name).get("vrde") == "on" else "screenshots"
         else:
             how = ("live over VNC" if st.get("vnc") else "screenshots") if st else "it shows the machine once it starts"
-        print(f"Opened labview on {name} ({how}).")
+        print(f"Opened LabViewer on {name} ({how}).")
 
 
 def cmd_screen(args):
@@ -1274,6 +1290,21 @@ def cmd_media(args):
         q.close()
 
 
+def disk_writes(name):
+    """How many writes and flushes the guest's hard disk has had (None: unknown)."""
+    try:
+        q = qmp(name)
+        try:
+            for d in q.cmd("query-blockstats"):
+                if d.get("device") == "hd0":
+                    return d["stats"]["wr_operations"], d["stats"]["flush_operations"]
+        finally:
+            q.close()
+    except (OSError, LabError):
+        pass
+    return None
+
+
 def cmd_stop(args):
     st = running(args.name)
     if not args.force:
@@ -1295,8 +1326,16 @@ def cmd_stop(args):
             finally:
                 q.close()
         deadline = time.time() + args.timeout
+        stays_on = st.get("engine") != "vbox" and PROFILES[load_machine(args.name)["profile"]].get("stays_on")
+        writes, quiet = None, time.time()
         while time.time() < deadline and pid_alive(st["pid"]):
             time.sleep(2)
+            if stays_on:                    # "It is now safe to turn off your computer."
+                now = disk_writes(args.name)
+                if now is None or now != writes:
+                    writes, quiet = now, time.time()
+                elif time.time() - quiet > 15 and not ping(args.name, 2):
+                    break
     if pid_alive(st["pid"]) and st.get("engine") == "vbox":
         vbox.power(path, args.name, "poweroff")
         for _ in range(30):
@@ -1316,7 +1355,7 @@ def cmd_stop(args):
         while time.time() < deadline and pid_alive(st["pid"]):
             time.sleep(0.2)
     if pid_alive(st["pid"]):
-        print(f"labctl: {args.name} didn't quit and was killed; its last disk changes may be lost", file=sys.stderr)
+        print(f"LabCtl: {args.name} didn't quit and was killed; its last disk changes may be lost", file=sys.stderr)
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(st["pid"]), "/F"], capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW)
@@ -1439,13 +1478,13 @@ def main(argv=None):
         r = args.fn(args)
         return r if isinstance(r, int) else 0
     except LabError as e:
-        print(f"labctl: {e}", file=sys.stderr)
+        print(f"LabCtl: {e}", file=sys.stderr)
         return 1
     except ConnectionRefusedError:
-        print("labctl: cannot connect to the machine (is it still starting?)", file=sys.stderr)
+        print("LabCtl: cannot connect to the machine (is it still starting?)", file=sys.stderr)
         return 1
     except socket.timeout:
-        print("labctl: no answer from the machine (timed out)", file=sys.stderr)
+        print("LabCtl: no answer from the machine (timed out)", file=sys.stderr)
         return 1
 
 
