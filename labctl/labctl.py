@@ -77,6 +77,10 @@ PROFILES = {
                    smp=2, install_extra=["-win2k-hack"], note="Windows 2000"),
     "xp":     dict(cpu="pentium3", memory=512, vga="cirrus", sound=["AC97"], disk="10G",
                    note="Windows XP, Server 2003"),
+    # 64-bit guests need QEMU's x86_64 program. XP x64 has no Cirrus driver, and
+    # is set up with the same files as 32-bit XP.
+    "xp64":   dict(cpu="Opteron_G1", memory=512, vga="std", sound=["AC97"], disk="10G",
+                   system="x86_64", setup="xp", note="Windows XP x64, Server 2003 x64"),
     "win7":   dict(cpu="coreduo", memory=1024, vga="std", sound=["AC97"], disk="20G",
                    note="Windows Vista, 7 (32-bit)"),
 }
@@ -84,11 +88,11 @@ PROFILES = {
 
 # VirtualBox's OS type per profile (labctl new --engine vbox).
 VBOX_OSTYPE = {"dos": "DOS", "win9x": "Windows98", "nt3": "WindowsNT3x", "nt4": "WindowsNT4",
-               "w2k": "Windows2000", "xp": "WindowsXP", "win7": "Windows7"}
+               "w2k": "Windows2000", "xp": "WindowsXP", "xp64": "WindowsXP_64", "win7": "Windows7"}
 
 
 # Guest tools built in build\ (agent\win32\build.cmd), copied to the share by init.
-GUEST_TOOLS = ("labagent.exe", "labdrv.exe", "labclick.exe")
+GUEST_TOOLS = ("labagent.exe", "labdrv.exe", "labclick.exe", "labset.exe")
 
 
 class LabError(Exception):
@@ -314,6 +318,33 @@ def agent_put(a, data, remote):
     return a.line()
 
 
+PUT_SPLIT = 1 << 20  # larger files go in 1 MB pieces, joined in the guest
+
+
+def put_file(a, m, data, remote):
+    """Sends a file of any size. A long transfer in one PUT once broke the
+    connection for good (8 MB, README Status), while 1 MB pieces work: a
+    larger file is sent as pieces that the guest appends with copy /b.
+    Returns "OK" or the agent's error line."""
+    if len(data) <= PUT_SPLIT:
+        return agent_put(a, data, remote)
+    path = remote.replace("/", "\\")
+    part = path + ".part"
+    r = agent_put(a, data[:PUT_SPLIT], path)
+    for i in range(PUT_SPLIT, len(data), PUT_SPLIT):
+        if r != "OK":
+            return r
+        r = agent_put(a, data[i:i + PUT_SPLIT], part)
+        if r != "OK":
+            return r
+        code = agent_shell_quiet(a, m, f'copy /b "{path}"+"{part}" "{path}" >nul')
+        if code != 0:
+            agent_shell_quiet(a, m, f'del "{part}"')
+            return f"ERR joining the pieces of {path} failed (copy /b exit code {code})"
+    agent_shell_quiet(a, m, f'del "{part}"')
+    return r
+
+
 def agent(name, timeout=10):
     return Agent(running(name)["serial"], timeout)
 
@@ -347,10 +378,12 @@ def exit_code(line):
     return (code & 0xFF) or (1 if code else 0)
 
 
-# The agent's limits (labagent.c): payloads up to 4000 bytes; a SHELL command
-# line is cut at 1024 characters with "%COMSPEC% /c " in front.
+# The agent's limits (labagent.c): payloads up to 4000 bytes. Through the shell,
+# cmd.exe on Windows NT 4.0 and 2000 takes lines up to 2047 characters,
+# "%COMSPEC% /c " included. (Agents built before 2026-12-28 cut shell
+# commands off at 1024 characters.)
 MAX_PAYLOAD = 4000
-MAX_SHELL = 990
+MAX_SHELL = 2000
 
 
 def check_payload(payload, shell):
@@ -423,8 +456,9 @@ def cmd_new(args):
                         "create", "-q", "-f", "qcow2", disk, size], check=True)
     m = dict(name=args.name, profile=args.profile, slot=slot, cpu=p["cpu"], memory=args.memory or p["memory"],
              vga=p["vga"], sound=p["sound"], disk=disk, share=True, encoding=args.encoding, extra=[])
-    if p.get("smp"):
-        m["smp"] = p["smp"]
+    for k in ("smp", "system"):
+        if p.get(k):
+            m[k] = p[k]
     save_json(machine_file(args.name), m)
     print(f"Created {args.name} ({p['note']}): {size} disk {disk}")
 
@@ -442,7 +476,7 @@ def cmd_prepare(args):
         shutil.rmtree(out, ignore_errors=True)
         print(f"Removed {out}.")
         return
-    src = os.path.join(SETUP_TEMPLATES, m["profile"])
+    src = os.path.join(SETUP_TEMPLATES, PROFILES[m["profile"]].get("setup", m["profile"]))
     if not os.path.isdir(src):
         raise LabError(f"no setup files for the {m['profile']} profile yet")
     if not args.key:
@@ -457,7 +491,7 @@ def cmd_prepare(args):
         with open(os.path.join(out, f), "wb") as h:
             h.write(data)
     import shutil
-    for exe in ("labagent.exe", "labclick.exe"):
+    for exe in ("labagent.exe", "labclick.exe", "labset.exe"):
         shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", exe), os.path.join(out, exe))
     print(f"Setup files are in {out} (they contain the product key: remove them with --clean after setup).")
 
@@ -560,8 +594,9 @@ def cmd_clone(args):
     if m.pop("engine", None) == "vbox":           # a VirtualBox backup: QEMU's hardware from the profile
         p = PROFILES[m["profile"]]
         m.update(cpu=p["cpu"], vga=p["vga"], sound=p["sound"], share=True, extra=[])
-        if p.get("smp"):
-            m["smp"] = p["smp"]
+        for k in ("smp", "system"):
+            if p.get(k):
+                m[k] = p[k]
         for k in ("serial_port", "ostype", "vbox_audio"):
             m.pop(k, None)
     save_json(machine_file(args.name), m)
@@ -757,7 +792,7 @@ def cmd_start(args):
         raise LabError("--ready is for VirtualBox machines (labctl savestate)")
     qmp_port = BASE_PORT + 10 * m["slot"]
     serial_port = qmp_port + 1
-    exe = qemu_tool("qemu-system-i386w" if args.show and os.name == "nt" else "qemu-system-i386")
+    exe = qemu_tool("qemu-system-" + m.get("system", "i386") + ("w" if args.show and os.name == "nt" else ""))
     q = [exe, "-name", m["name"], "-machine", "pc", "-cpu", m["cpu"], "-m", str(m["memory"]),
          "-rtc", "base=localtime", "-nic", "none", "-vga", m["vga"],
          # Throwaway unless --keep: changes go to a temporary overlay (only on
@@ -916,7 +951,7 @@ def cmd_put(args):
         data = f.read()
     a = agent(args.name, timeout=120)
     try:
-        r = agent_put(a, data, args.remote)
+        r = put_file(a, load_machine(args.name), data, args.remote)
         if r != "OK":
             raise LabError(agent_error(args.name, r))
         print(f"Copied {len(data)} bytes to {args.remote}.")
@@ -968,8 +1003,7 @@ def cmd_putdir(args):
                 files.append((os.path.join(local, rel), remote + "\\" + rel.replace("/", "\\")))
     a = agent(args.name, timeout=120)
     try:
-        # Make the folders in batches: labagent cuts shell commands off at about 1000
-        # characters (see README, Status).
+        # Make the folders in batches, within the shell's line limit (MAX_SHELL).
         batch = []
         for d in dirs + [None]:
             cmd = " & ".join(f'mkdir "{x}" 2>nul' for x in batch)
@@ -983,7 +1017,7 @@ def cmd_putdir(args):
         for src, dst in files:
             with open(src, "rb") as f:
                 data = f.read()
-            r = agent_put(a, data, dst)
+            r = put_file(a, m, data, dst)
             if r != "OK":
                 raise LabError(f"{dst}: " + agent_error(args.name, r))
             total += len(data)

@@ -21,6 +21,9 @@
  *   SHELL <ms> <n>\n<cmd>      the same through %COMSPEC% /c
  *                              -> OUT <n>\n<bytes> ... then EXIT <code>,
  *                                 TIMEOUT or ERR <text>
+ *                              On a timeout the program and everything it
+ *                              started are ended (a job object, Windows 2000
+ *                              and later; older systems end the program only).
  *   START <n>\n<cmd>           start a program, don't wait -> OK <pid>
  *   PUT <n> <path>\n<bytes>    write a file -> OK | ERR <text>
  *   GET <path>                 read a file -> DATA <n>\n<bytes> | ERR <text>
@@ -216,9 +219,36 @@ static void cmd_ping(void)
 
 /* Runs a command with its output going to a temporary file, and streams the
  * file to the host while it runs. */
+typedef HANDLE (WINAPI *CreateJobObjectA_t)(LPSECURITY_ATTRIBUTES, LPCSTR);
+typedef BOOL (WINAPI *AssignProcessToJobObject_t)(HANDLE, HANDLE);
+typedef BOOL (WINAPI *TerminateJobObject_t)(HANDLE, UINT);
+
+/* A job object for a new process, so a timeout can end it with everything it
+ * started. Job objects came with Windows 2000: on older systems, NULL. */
+static HANDLE job_create(void)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    CreateJobObjectA_t create = k ? (CreateJobObjectA_t)GetProcAddress(k, "CreateJobObjectA") : NULL;
+    return create ? create(NULL, NULL) : NULL;
+}
+
+static int job_assign(HANDLE job, HANDLE process)
+{
+    AssignProcessToJobObject_t assign = (AssignProcessToJobObject_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AssignProcessToJobObject");
+    return job && assign && assign(job, process);
+}
+
+static void job_terminate(HANDLE job)
+{
+    TerminateJobObject_t term = (TerminateJobObject_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TerminateJobObject");
+    if (term) term(job, 1);
+}
+
 static void cmd_run(DWORD timeout, char *cmdline, int shell)
 {
-    char temp_dir[MAX_PATH], temp[MAX_PATH], full[2300];
+    char temp_dir[MAX_PATH], temp[MAX_PATH], *full = NULL;
+    HANDLE job = NULL;
+    int in_job = 0;
     SECURITY_ATTRIBUTES sa;
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
@@ -231,11 +261,15 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     if (shell) {
         char comspec[MAX_PATH];
         if (!GetEnvironmentVariableA("COMSPEC", comspec, MAX_PATH)) lstrcpyA(comspec, g_win9x ? "command.com" : "cmd.exe");
-        if (lstrlenA(cmdline) > 1700) { send_line("ERR command too long"); DeleteFileA(temp); return; }
+        /* Built with lstrcat: wsprintf stops at 1024 characters. */
+        full = (char *)HeapAlloc(GetProcessHeap(), 0, lstrlenA(comspec) + lstrlenA(cmdline) + lstrlenA(temp) + 16);
+        if (!full) { send_line("ERR out of memory"); DeleteFileA(temp); return; }
+        lstrcpyA(full, comspec);
+        lstrcatA(full, " /c ");
+        lstrcatA(full, cmdline);
         /* COMMAND.COM on Windows 9x is a DOS program and ignores the handles
          * passed to it: redirect its output to the file in the command. */
-        if (g_win9x) wsprintfA(full, "%s /c %s > %s", comspec, cmdline, temp);
-        else wsprintfA(full, "%s /c %s", comspec, cmdline);
+        if (g_win9x) { lstrcatA(full, " > "); lstrcatA(full, temp); }
         cmdline = full;
     }
     sa.nLength = sizeof(sa);
@@ -248,6 +282,7 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
         if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
         if (rd != INVALID_HANDLE_VALUE) CloseHandle(rd);
         DeleteFileA(temp);
+        if (full) HeapFree(GetProcessHeap(), 0, full);
         return;
     }
     memset(&si, 0, sizeof(si));
@@ -257,18 +292,33 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     si.hStdInput = NULL;
     si.hStdOutput = out;
     si.hStdError = out;
-    if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    job = job_create();
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, job ? CREATE_SUSPENDED : 0, NULL, NULL, &si, &pi)) {
         send_error("cannot start");
         CloseHandle(out);
         CloseHandle(rd);
         DeleteFileA(temp);
+        if (job) CloseHandle(job);
+        if (full) HeapFree(GetProcessHeap(), 0, full);
         return;
+    }
+    if (full) HeapFree(GetProcessHeap(), 0, full);
+    if (job) {
+        /* Started suspended, so it can't start anything before it is in the
+         * job. Programs it starts join the job too. */
+        in_job = job_assign(job, pi.hProcess);
+        ResumeThread(pi.hThread);
     }
     CloseHandle(out);    /* the child has its own copy */
     while (!done) {
         r = WaitForSingleObject(pi.hProcess, 200);
         if (r == WAIT_OBJECT_0) done = 1;
-        else if (timeout && (waited += 200) >= timeout) { TerminateProcess(pi.hProcess, 1); timed_out = done = 1; }
+        else if (timeout && (waited += 200) >= timeout) {
+            if (in_job) job_terminate(job);
+            else TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            timed_out = done = 1;
+        }
         for (;;) {    /* send what was written so far */
             DWORD got = 0;
             if (!ReadFile(rd, g_buf, CHUNK, &got, NULL) || !got) break;
@@ -277,6 +327,7 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
         }
     }
     GetExitCodeProcess(pi.hProcess, &code);
+    if (job) CloseHandle(job);    /* without a kill-on-close limit: programs left running keep running */
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(rd);

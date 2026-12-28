@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.CreateNamedPipeW.restype = wt.HANDLE
@@ -77,6 +78,18 @@ def main():
     cmd = b"ping -n 6 127.0.0.1"
     r, out = run(p, f"SHELL 1000 {len(cmd)}", cmd)
     check("SHELL timeout", r == "TIMEOUT", r)
+    # A timeout ends what the command started, too (a job object).
+    late = os.path.join(tempfile.gettempdir(), "labagent-late-%d.txt" % os.getpid())
+    cmd = f'start /b cmd /c "ping -n 4 127.0.0.1 >nul & echo late> {late}" & ping -n 30 127.0.0.1'.encode()
+    r, out = run(p, f"SHELL 1000 {len(cmd)}", cmd)
+    time.sleep(5)
+    check("SHELL timeout ends started programs", r == "TIMEOUT" and not os.path.exists(late), r)
+    if os.path.exists(late):
+        os.remove(late)
+    # Shell commands longer than wsprintf's 1024 characters arrive whole.
+    cmd = b"echo " + b"x" * 1500 + b"END"
+    r, out = run(p, f"SHELL 0 {len(cmd)}", cmd)
+    check("SHELL command of 1500 characters", r == "EXIT 0" and b"xEND" in out, f"{r} {len(out)} bytes")
     cmd = b"cmd.exe /c exit 3"
     r, out = run(p, f"RUN 0 {len(cmd)}", cmd)
     check("RUN", r == "EXIT 3", r)

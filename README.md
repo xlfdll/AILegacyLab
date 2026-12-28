@@ -45,7 +45,11 @@ lab's machines never appear in, or change, your own VirtualBox setup.
 - Python 3.8 or later (standard library only).
 - To build `labagent`: Visual C++ (x86).
 - `AILAB_HOME`: the data folder. Required; `labctl init` creates its
-  subfolders. For example `setx AILAB_HOME D:\Lab` (then open a new prompt).
+  subfolders.
+
+Put these settings in a file named `.env` in the project folder (copy
+`.env.example`; git ignores `.env`). Environment variables with the same names
+win over the file.
 
 ## labctl
 
@@ -139,6 +143,7 @@ folder never changes. To get files out, use `labctl get`.
 | `nt4` | Windows NT 4.0 | Pentium | 128 MB | 2 GB | Cirrus | SB16 |
 | `w2k` | Windows 2000 | 2 × Pentium III | 256 MB | 8 GB | Cirrus | SB16 |
 | `xp` | Windows XP, Server 2003 | Pentium III | 512 MB | 10 GB | Cirrus | AC97 |
+| `xp64` | Windows XP x64, Server 2003 x64 | Opteron (64-bit) | 512 MB | 10 GB | VGA | AC97 |
 | `win7` | Windows Vista, 7 (32-bit) | Core Duo | 1 GB | 20 GB | VGA | AC97 |
 
 Every QEMU machine also has: an IDE disk, the share as a second IDE disk (left
@@ -177,42 +182,38 @@ port, and checks every command.
 
 ## Status
 
-- `labagent`: all commands pass the test on Windows 11, and it runs in the XP
-  guests. Known bug: `SHELL` accepts commands up to 1700 characters, but
-  builds the `%COMSPEC% /c ...` line with `wsprintfA`, which stops at 1024
-  characters, so longer commands are silently cut off. Keep shell commands
-  under about 1000 characters (`putdir` does) until the agent is fixed and
-  redeployed.
-  Also: one large `put` (an 8 MB file over serial) broke the connection for
-  good (the agent stopped answering; `stop --force` was the way out). Pieces of
-  1 MB, each in its own `put`, worked; join them in the guest with `copy /b`.
-  Until `put` splits large files itself, send them that way.
-- labagent's latest build (refused payloads skipped, larger line and path
-  buffers) is in all three guests and the share, deployed 2026-12-27. To
+- `labagent`: all commands pass the test on Windows 11, and it runs in the
+  Windows 2000 and XP guests. Shell commands can be up to 2000 characters
+  (`cmd.exe` on Windows NT 4.0 and 2000 takes 2047); use `labctl script` for
+  longer ones.
+- `put` and `putdir` send files over 1 MB in 1 MB pieces and join them in the
+  guest with `copy /b`: one 8 MB file sent whole once broke the connection
+  for good (the agent stopped answering; `stop --force` was the way out).
+- labagent's latest build (whole shell commands, timeouts end everything a
+  command started) is in `xp`, `w2k` and `xpvb`, deployed 2026-12-28. To
   update a running guest's agent: `put` the new exe next to the old one as
   `labagent.new`, `launch` a batch that retries `copy /y labagent.new
   labagent.exe` until it succeeds and then starts it, and send the agent
   `QUIT` (the copy succeeds once the old agent has exited; Windows 2000 has
   no `taskkill`).
-- Known limits: a SHELL command that times out ends only `cmd.exe`, not the
-  program it started (which then keeps the agent's temporary output file in
-  the guest's TEMP). Commands and guest paths use one code page per machine
-  (`new --encoding`, the OEM code page by default), while Windows reads
-  commands and paths in the ANSI code page: keep them to ASCII.
+- Known limits: a command that times out is ended with everything it started
+  only on Windows 2000 and later (job objects); on older systems only the
+  program itself (`cmd.exe`) ends. Commands and guest paths use one code page
+  per machine (`new --encoding`, the OEM code page by default), while Windows
+  reads commands and paths in the ANSI code page: keep them to ASCII.
 - Guest shell commands: `%errorlevel%` in a one-line `run` is read before the
   line runs, so `& echo %errorlevel%` always shows the old value. Use
   `& if errorlevel 1 (echo FAILED) else (echo ok)`. A program that pops up an
   error box (for example running an x64 exe on 32-bit XP) blocks `run` until
   the box is closed: take a screenshot, then `key NAME ret`.
-- `labctl`: start, stop, screenshots, keys, typing and recording work with an
-  empty machine (no system installed). Sound recording is unchecked until a
-  guest plays something.
+- `labctl`: start, stop, screenshots, keys, typing and recording work (sound
+  recording checked on `xp` and `w2k`).
 - labview: live VNC mode and screenshot mode both checked.
 - Windows XP (QEMU, `xp`): installed unattended, agent checked, sound working, backed up.
 - Windows 2000 Professional SP4 (QEMU, `w2k`, for testing): installed
   unattended with 2 CPUs (see [docs/vm-issues.md](docs/vm-issues.md)), agent
   checked, backed up. Automatic logon fixed to survive reboots (2026-12-27).
-  Display at setup's default, 640x480. Sound: QEMU's SB16 with Windows 2000's
+  Display 1024x768, 16-bit color, and full volume (both set with `labset`). Sound: QEMU's SB16 with Windows 2000's
   own "Sound Blaster 16 or AWE32 or compatible (WDM)" driver, added by hand
   (see [docs/vm-issues.md](docs/vm-issues.md)); playback checked by recording
   (`start --record`).
@@ -250,7 +251,8 @@ port, and checks every command.
 | `labctl/rdpview.py` | labview's view-only RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
 | `agent/win32/labclick.c` | Guest tool: moves the mouse and clicks (`labctl click`), for dialogs the keyboard can't reach. XP setup puts it in the Windows folder. |
 | `agent/win32/labdrv.c` | Guest tool: installs a driver (.inf) for a device without the wizard (Windows 2000 and later). |
-| `setup/xp/` | Unattended setup of Windows XP: answer file and first-logon script. |
+| `agent/win32/labset.c` | Guest tool: sets the display mode (`labset display 1024 768 16`) and the sound volume (`labset volume 100`) without dialogs. Run it with `labctl run`. |
+| `setup/xp/` | Unattended setup of Windows XP, 32-bit and x64: answer file and first-logon script. |
 | `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script, its registry settings, and `labautologon.reg` (imported at every logon). |
 | `docs/vm-issues.md` | Problems of particular systems in QEMU and VirtualBox, and their workarounds. |
 | `agent/win32/labagent.c`, `build.cmd` | The guest agent. |

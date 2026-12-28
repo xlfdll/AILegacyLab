@@ -32,6 +32,8 @@ reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v St
 
 rem labclick: clicks for dialogs the keyboard can't reach (labctl click).
 copy /y A:\labclick.exe %SystemRoot%\labclick.exe
+rem labset: display mode and sound volume.
+copy /y A:\labset.exe %SystemRoot%\labset.exe
 
 rem labagent: starts with every logon, on COM1.
 A:\labagent.exe /install COM1
