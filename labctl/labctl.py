@@ -845,7 +845,7 @@ def cmd_start(args):
         q += ["-device", f"{card},audiodev=snd"]
     # Not while installing: Windows 2000 setup gives the share's partition C:
     # and installs on E:.
-    if m.get("share", True) and not args.no_share and not installing:
+    if m.get("share", True) and not args.no_share and not args.install:
         # IDE disks can't be read-only, so the guest may write to the share,
         # but writes go to a temporary overlay: the host folder never changes.
         q += ["-drive", f"file=fat:{qopt(path('share'))},if=ide,index=1,format=raw,snapshot=on"]
@@ -1264,6 +1264,10 @@ def cmd_media(args):
             print("Ejected.")
         else:
             file = os.path.abspath(args.floppy or args.cd)
+            if args.floppy and os.path.isdir(file):     # a folder: made into a floppy image
+                img = path("run", args.name + "-floppy.img")
+                vbox_call(lambda _, src: vbox.make_floppy(src, img), file)
+                file = img
             q.cmd("blockdev-change-medium", device=dev, filename=file, format="raw", **{"read-only-mode": "read-only"})
             print(f"Inserted {file}.")
     finally:
@@ -1306,8 +1310,13 @@ def cmd_stop(args):
             q.close()
         except (OSError, LabError):
             pass
-        time.sleep(1)
+        # QEMU writes what it still holds of the disk before it ends: killing
+        # it too early loses the guest's last changes.
+        deadline = time.time() + 60
+        while time.time() < deadline and pid_alive(st["pid"]):
+            time.sleep(0.2)
     if pid_alive(st["pid"]):
+        print(f"labctl: {args.name} didn't quit and was killed; its last disk changes may be lost", file=sys.stderr)
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(st["pid"]), "/F"], capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW)
@@ -1400,7 +1409,7 @@ def main(argv=None):
     p = add("putdir", cmd_putdir, "copy a folder tree into the guest"); p.add_argument("name"); p.add_argument("local"); p.add_argument("remote")
     p.add_argument("--exclude", action="append", metavar="PATTERN", help="skip files and folders whose name matches (repeatable)")
     p = add("get", cmd_get, "copy a file out of the guest"); p.add_argument("name"); p.add_argument("remote"); p.add_argument("local", nargs="?")
-    p = add("view", cmd_view, "watch machines' screens in a window with tabs (view only)")
+    p = add("view", cmd_view, "watch machines' screens in a window with tabs (view only until you allow input)")
     p.add_argument("names", nargs="+", metavar="name"); p.add_argument("--interval", type=float, default=1, help="seconds between screenshots without VNC")
     p.add_argument("--zoom", type=float, choices=[0.5, 1.0], default=1.0, help="start at 0.5x or 1x")
     p.add_argument("--new-window", action="store_true", help="open another window instead of adding tabs to the open one")

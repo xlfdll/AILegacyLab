@@ -1,10 +1,10 @@
-"""A view-only RDP picture inside a tkinter window (Windows only).
+"""An RDP picture inside a tkinter window (Windows only).
 
 Hosts Windows' own Remote Desktop control (mstscax.dll, the engine of
 mstsc) in a child window through ATL's AtlAxWin, and drives it through
 IDispatch with ctypes, so nothing beyond the standard library is needed.
-The control's window is disabled, so it never receives keys or clicks: the
-view is read-only, like labview's VNC view.
+The control's window is disabled at first, so no keys or clicks reach it;
+allow_input() enables it.
 
 Used for VirtualBox machines, whose built-in remote display speaks RDP.
 """
@@ -148,7 +148,7 @@ class Dispatch:
 
 
 class RdpView:
-    """A view-only Remote Desktop picture in the window `parent` (an HWND)."""
+    """A Remote Desktop picture in the window `parent` (an HWND)."""
 
     def __init__(self, parent, width, height):
         global _atl
@@ -172,6 +172,9 @@ class RdpView:
         self.rdp = Dispatch(disp)
         _user32.EnableWindow(wintypes.HWND(self.hwnd), False)     # view only: no keys or clicks reach it
 
+    def allow_input(self, on):
+        _user32.EnableWindow(wintypes.HWND(self.hwnd), on)
+
     def connect(self, host, port, width, height):
         r = self.rdp
         r.put("Server", host)
@@ -186,6 +189,10 @@ class RdpView:
                             ("AudioRedirectionMode", 2), ("GrabFocusOnConnect", False)):
             if self._has(adv, name):
                 adv.put(name, value)
+        if self._has(r, "SecuredSettings2"):
+            secured = r.get("SecuredSettings2")
+            if self._has(secured, "KeyboardHookMode"):
+                secured.put("KeyboardHookMode", 1)      # Alt+Tab and the Windows key: to the guest, while it has the focus
         r.call("Connect")
 
     @staticmethod

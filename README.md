@@ -85,7 +85,7 @@ labctl exec NAME "PROGRAM ARGS" [--timeout S]   the same without the shell (up t
 labctl launch NAME "PROGRAM"        start a program, don't wait (GUI programs)
 labctl put NAME LOCAL REMOTE | get NAME REMOTE [LOCAL]
 labctl putdir NAME LOCALDIR REMOTEDIR [--exclude PATTERN ...]   copy a folder tree in
-labctl view NAME [NAME ...] [--new-window]   watch the screens in a window with tabs (view only)
+labctl view NAME [NAME ...] [--new-window]   watch the screens in a window with tabs (view only until you allow input)
 labctl view NAME --vnc | --rdp
                                     open an interactive viewer (--vnc: QEMU, --rdp: VirtualBox)
 labctl screen NAME [FILE.png]
@@ -124,7 +124,7 @@ password, so nothing else should reach it.
 
 `labctl view NAME` opens **labview** (also on a stopped machine: it picks
 the machine up whenever it starts, and turns its status bar red and grays the picture out when it stops), a small window that shows the
-machine's screen and never sends it any input, so it can stay open while
+machine's screen. At first it sends no input, so it can stay open while
 setups and tests run.
 
 Each machine has a tab, with a dot that is green while the machine runs, red
@@ -138,6 +138,16 @@ refreshed. Later `labctl view` commands reach the open window through a
 The speaker button (or Ctrl+M) plays the sound of the machine in front; it is
 off at first, and green while on. The sound comes over VNC, so it works for
 QEMU machines, not for VirtualBox ones.
+
+The keyboard button (or Ctrl+I) allows input to the machine in front; it is
+off at first, for each machine, and yellow while on.
+
+- QEMU machines: click the picture to capture the keyboard and mouse. Every
+  key goes to the guest, Alt+Tab and the Windows key too. Right Ctrl lets go
+  (as does another window coming to the front); Right Ctrl+Del sends
+  Ctrl+Alt+Del.
+- VirtualBox machines: the picture takes input like a Remote Desktop window;
+  Ctrl+Alt+End sends Ctrl+Alt+Del. The mouse isn't captured.
 
 VirtualBox machines are shown live over VirtualBox's
 RDP server (127.0.0.1, port 3400 plus the machine's slot, no password):
@@ -218,8 +228,9 @@ port, and checks every command.
   for good (the agent stopped answering; `stop --force` was the way out).
 - labagent shows a tray icon (Windows 95 and NT 4.0 and later): green when
   idle, amber while a command runs, with the command in its tooltip.
-- labagent's latest build (tray icon) is in all six machines, deployed
-  2026-12-28. To
+- labagent's latest build (tray icon) is in the six machines of
+  the NT family, deployed 2026-12-28; `win98` has a later one that fixes shell
+  commands on Windows 9x. To
   update a running guest's agent: `put` the new exe next to the old one as
   `labagent.new`, `launch` a batch that retries `copy /y labagent.new
   labagent.exe` until it succeeds and then starts it, and send the agent
@@ -238,6 +249,15 @@ port, and checks every command.
 - `labctl`: start, stop, screenshots, keys, typing and recording work (sound
   recording checked on `xp` and `w2k`).
 - labview: live VNC mode and screenshot mode both checked.
+- MS-DOS 6.22 with Windows 3.11 (QEMU, `dos`, for testing): installed by hand
+  (see [docs/vm-issues.md](docs/vm-issues.md)). CD-ROM (E:), mouse and SB16
+  (A220 I5 D1 H5) set up, 613 KB free for programs; type `win` for Windows.
+  Windows' startup sound recorded, backed up. There is no agent for DOS: use
+  `key`, `type` and `screen`, and pass files in through the share disk (D:),
+  which is read when the machine starts. Exit Windows before `stop --force`.
+- Windows 98 Second Edition (QEMU, `win98`, for testing): installed mostly
+  unattended (see [docs/vm-issues.md](docs/vm-issues.md)), agent checked,
+  logs on by itself, 800x600 in 16-bit color, SB16 sound recorded, backed up.
 - Windows NT 4.0 Workstation SP6a (QEMU, `nt4`, for testing): installed by
   hand (about 10 minutes of setup; see [docs/vm-issues.md](docs/vm-issues.md)),
   SP6a with high encryption and the Security Rollup Package (Q299444), agent
@@ -297,11 +317,14 @@ port, and checks every command.
 | `labctl/serialbridge.py` | Relays a VirtualBox machine's COM1 (a named pipe) to labctl on 127.0.0.1, for the whole run. |
 | `labctl/labview.py` | The screen viewer (tkinter). |
 | `labctl/hostsound.py` | Plays a machine's sound on the host for labview (waveOut, ctypes). |
-| `labctl/rdpview.py` | labview's view-only RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
+| `labctl/hostinput.py` | labview's keyboard and mouse capture for QEMU machines (low-level hooks, ctypes). |
+| `labctl/rdpview.py` | labview's RDP picture: Windows' Remote Desktop control, hosted with ATL and driven through IDispatch (ctypes). |
 | `agent/win32/labclick.c` | Guest tool: moves the mouse and clicks (`labctl click`), for dialogs the keyboard can't reach. XP setup puts it in the Windows folder. |
 | `agent/win32/labdrv.c` | Guest tool: installs a driver (.inf) for a device without the wizard (Windows 2000 and later). |
 | `agent/win32/labset.c` | Guest tool: sets the display mode (`labset display 1024 768 16`), the sound volume (`labset volume 100`), the computer name (`labset name NAME`, which keeps automatic logon working) and the workgroup (`labset workgroup NAME`) without dialogs; `labset info` shows the last two. Run it with `labctl run`. |
 | `setup/xp/` | Unattended setup of Windows XP, 32-bit and x64: answer file and first-logon script. |
+| `setup/dos/` | CONFIG.SYS and AUTOEXEC.BAT for MS-DOS 6.22. |
+| `setup/win9x/` | Unattended setup of Windows 98: `msbatch.inf`, first-start script and registry settings. |
 | `setup/nt4/` | Windows NT 4.0: first-logon script and registry settings (setup itself is done by hand). |
 | `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script, its registry settings, and `labautologon.reg` (imported at every logon). |
 | `docs/vm-issues.md` | Problems of particular systems in QEMU and VirtualBox, and their workarounds. |

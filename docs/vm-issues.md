@@ -53,6 +53,72 @@ XP installed under QEMU doesn't boot in VirtualBox (it stops after its
 drivers load), so VirtualBox machines get their own install. Windows NT 4.0
 can be cloned: see its section.
 
+## Windows 98
+
+### QEMU: installing
+
+- The CD (and its boot floppy) shows "Boot from Hard Disk / CD-ROM" and picks
+  the hard disk after a few seconds. With an empty disk that is a black screen
+  with a cursor: the PC runs the empty boot sector. Answer `2` in time.
+- The second menu's "Start computer with CD-ROM support" gives a prompt;
+  "Start Windows 98 Setup" goes straight to setup, without the unattended file.
+- Setup partitions and formats an empty disk itself (choose large disk
+  support for FAT32). When it then asks to press Enter for the routine check,
+  quit with Esc and start again to the prompt.
+- Unattended: put in the floppy from `labctl prepare` (`labctl media NAME
+  --floppy FOLDER`), copy it to `C:\LABSETUP`, put the boot floppy back and run
+  `D:\WIN98\SETUP.EXE C:\LABSETUP\MSBATCH.INF /is /im /ie /nf`.
+- The unattended file doesn't suppress three pages after the first restart:
+  User Information (Enter), License Agreement (Alt+A, Enter) and Product Key,
+  already filled in (Enter). Then Finish.
+- "Updating System Settings" can stand still for minutes: it is working as
+  long as `info blockstats` shows the disk being written.
+- At the first logon, press Enter with an empty password: Windows doesn't ask
+  again.
+- Setup finds the SB16 and the Cirrus display by itself.
+- To replace labagent, `put` it as `C:\WINDOWS\labagent.new` and a
+  `C:\WINDOWS\wininit.ini` with `[rename]` and
+  `C:\WINDOWS\labagent.exe=C:\WINDOWS\labagent.new`, then restart.
+
+### Shell commands (any engine)
+
+Commands go through COMMAND.COM: about 90 characters at most (labagent refuses
+longer ones), no `&`, no error output, output only when the command has ended.
+A 32-bit console program's output is safest through a file: `run NAME
+"program > C:\out.txt"`, then `type` it.
+
+## MS-DOS 6.22 and Windows 3.11
+
+### QEMU: installing
+
+- Install with `--install` (or `--no-share`): with an empty hard disk, DOS
+  gives C: to the share disk, so FORMAT and the files go there and are lost
+  when the machine stops. The machine then says "not a bootable disk".
+- FDISK writes the partition table only when it is left (Esc to the end), not
+  when it says the partition is created.
+- The Upgrade edition's setup wants a DOS on the hard disk. Start from disk 1
+  (F5 skips its setup), run `FDISK`, restart, `FORMAT C: /S`, start from C: and
+  run `A:SETUP /G` (`/G`: no uninstall disk).
+- Setup doesn't install the mouse driver: `EXPAND A:\MOUSE.CO_
+  C:\DOS\MOUSE.COM` (disk 2).
+- `setup/dos/` has the CONFIG.SYS and AUTOEXEC.BAT used here. They need
+  `OAKCDROM.SYS` (CD-ROM driver) from the Windows 98 boot floppy in `C:\DOS`.
+  They must have DOS line endings.
+- Windows 3.11 setup looks for programs on the empty CD drive too: Cancel
+  "Cannot read from drive E" each time.
+
+### QEMU: Windows 3.11 sound
+
+Control Panel, Drivers, Add, "Creative Labs Sound Blaster 1.5" works with the
+SB16. Its port and interrupt buttons start empty and the keyboard can't reach
+them. Accepting it like that gives "A configuration or hardware problem has
+occurred" at every start. Add this to `C:\WINDOWS\SYSTEM.INI` (the section has
+this name for the 2.0 driver file too):
+
+    [sndblst.drv]
+    port=220
+    int=5
+
 ## Windows NT 4.0
 
 ### QEMU: installing
@@ -104,6 +170,12 @@ Control Panel, Multimedia, Devices (source: `I386` on the CD, then replace
   Display Properties at every logon: `labset display 800 600 4` ends that
   (the VGA driver has 16 colors).
 - Give the clone its own computer name.
+- labview's input over RDP: the guest's PS/2 mouse gets movements, so NT's
+  mouse acceleration makes its pointer drift from yours. Fixed in `nt4vb` with
+  `MouseSpeed`, `MouseThreshold1` and `MouseThreshold2` = `"0"` in
+  `HKCU\Control Panel\Mouse`. If the pointers still differ, push the
+  pointer into a corner of the picture. (XP with the Guest Additions gets
+  positions and needs nothing.)
 
 ### Any engine: `exit N` in commands
 

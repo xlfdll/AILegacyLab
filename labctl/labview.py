@@ -12,8 +12,11 @@ off at first. QEMU machines only (their sound comes over VNC).
 
 It watches live over VNC when the machine has it (machines started by
 labctl after VNC was added), and otherwise refreshes a screenshot taken
-through QEMU's control connection. It is view-only: it never sends keys or
-mouse input to the machine. Python standard library only (tkinter).
+through QEMU's control connection. It is view-only at first: it sends no keys
+or mouse input until the keyboard button (or Ctrl+I) allows it for the machine
+in front. Then a click on a QEMU machine's picture captures the keyboard and
+mouse; Right Ctrl lets go, Right Ctrl+Del sends Ctrl+Alt+Del. A VirtualBox
+machine takes input like any Remote Desktop window (Ctrl+Alt+End there). Python standard library only (tkinter).
 """
 
 import argparse
@@ -38,6 +41,11 @@ try:
     import hostsound  # noqa: E402
 except (ImportError, OSError, AttributeError):
     hostsound = None
+
+try:
+    import hostinput  # noqa: E402
+except (ImportError, OSError, AttributeError):
+    hostinput = None
 
 labctl.WATCH_ONLY = True
 
@@ -64,6 +72,21 @@ class Frame:
         self.has_sound = False         # the machine's VNC server offers its sound
         self.sound_on = False          # the window wants it played
         self.player = None
+        self.has_keys = False          # the VNC server takes PC key numbers
+        self.absolute = False          # the guest's mouse reports positions (a tablet), not movement
+        self.at = (0, 0)               # the last position sent to such a mouse
+
+    def send_key(self, number, symbol, down):
+        self.send(struct.pack(">BBHII", 255, 0, 1 if down else 0, symbol, number))
+
+    def send_mouse(self, dx, dy, buttons):
+        if self.absolute:
+            x = min(max(self.at[0] + dx, 0), max(self.width - 1, 0))
+            y = min(max(self.at[1] + dy, 0), max(self.height - 1, 0))
+            self.at = (x, y)
+        else:                          # QEMU's form of movement: 0x7FFF is none
+            x, y = (min(max(d, -2000), 2000) + 0x7FFF for d in (dx, dy))
+        self.send(struct.pack(">BBHH", 5, buttons, x, y))
 
     def send(self, data):
         with self.send_lock:
@@ -107,10 +130,11 @@ class Frame:
         return not self.done
 
 
-# ---- VNC (RFB 3.8, view-only) ------------------------------------------------
+# ---- VNC (RFB 3.8) -----------------------------------------------------------
 
-# QEMU's sound messages: client and server message 255, submessage 1.
-ENC_SOUND = -259
+# QEMU's extensions. Sound: client and server message 255, submessage 1.
+# Keys: client message 255, submessage 0. Mouse: movement instead of positions.
+ENC_MOUSE, ENC_KEYS, ENC_SOUND = -257, -258, -259
 
 
 def sound_request(on):
@@ -153,7 +177,7 @@ def vnc_reader(name, port, frame):
             vnc_session(name, sock, frame)
         finally:
             frame.sock = None
-            frame.has_sound = False
+            frame.has_sound = frame.has_keys = False
             frame.stop_player()
 
 
@@ -174,8 +198,8 @@ def vnc_session(name, sock, frame):
     recv_exact(sock, struct.unpack(">I", recv_exact(sock, 4))[0])
     # 32-bit little-endian true color: bytes arrive as B G R X.
     sock.sendall(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-    # Raw, screen size changes, and sound.
-    encodings = [0, -223] + ([ENC_SOUND] if hostsound else [])
+    # Raw, screen size changes, mouse movement, key numbers, and sound.
+    encodings = [0, -223, ENC_MOUSE, ENC_KEYS] + ([ENC_SOUND] if hostsound else [])
     sock.sendall(struct.pack(f">BxH{len(encodings)}i", 2, len(encodings), *encodings))
     with frame.lock:
         frame.width, frame.height = w, h
@@ -204,6 +228,10 @@ def vnc_session(name, sock, frame):
                         frame.width, frame.height = rw, rh
                         frame.bgrx = bytearray(rw * rh * 4)
                         frame.dirty = True
+                elif enc == ENC_MOUSE:                      # sent when the guest's mouse kind changes
+                    frame.absolute = bool(x)
+                elif enc == ENC_KEYS:
+                    frame.has_keys = True
                 elif enc == ENC_SOUND:                      # the server can send the sound
                     # 16-bit signed (3), stereo.
                     frame.send(struct.pack(">BBHBBI", 255, 1, 2, 3, hostsound.CHANNELS, hostsound.RATE))
@@ -373,6 +401,7 @@ def machine_info(name):
 STOPPED = "the machine has stopped"
 DARK, STRIP, GRAY, WHITE, RED = "#202020", "#303030", "#a0a0a0", "#ffffff", "#a01c1c"
 MUTED, SPEAKER = "\U0001f507", "\U0001f50a"
+KEYBOARD = "\u2328"
 DOT_RUNNING, DOT_STOPPED, DOT_WAITING = "#4cc261", "#e05050", "#c0a040"
 
 
@@ -401,6 +430,8 @@ class MachineView:
         self.photo = self.full = None
         self.masked = False                             # the picture is grayed out: the machine stopped
         self.view = self.holder = self.key = None       # the live RDP picture
+        self.input_on = False                           # keys and mouse may go to this machine
+        self.label.bind("<ButtonRelease-1>", lambda e: window.capture_input())
         self.shot = None                                # its latest copy, shown when it stops
         self.retry, self.ticks = 0.0, 0
         threading.Thread(target=self.reader, daemon=True).start()
@@ -481,6 +512,23 @@ class MachineView:
         if self.full is not None:
             self.draw(self.full)
 
+    def set_input(self, on):
+        self.input_on = on
+        if self.view:
+            self.view.allow_input(on)
+
+    def input_text(self):
+        """What the status bar says about input."""
+        if not self.input_on:
+            return "view only"
+        if self.view:
+            return "input on: click the picture, Ctrl+Alt+End for Ctrl+Alt+Del"
+        if not self.frame.has_keys:
+            return "input on, but not possible now"
+        if self.window.capture:
+            return "input captured: Right Ctrl lets go, with Del: Ctrl+Alt+Del"
+        return "input on: click the picture to take control"
+
     def rdp_size(self):
         _, w, h = self.key
         return (w // 2, h // 2) if self.window.half else (w, h)
@@ -503,6 +551,7 @@ class MachineView:
                 self.frame.status = f"RDP: {e}"
             return
         self.view, self.holder = view, holder
+        view.allow_input(self.input_on)
 
     def rdp_close(self):
         if self.view:
@@ -572,6 +621,7 @@ class Window:
         self.interval, self.half, self.requests = interval, half, requests
         self.views, self.tabs, self.current = [], {}, None
         self.sound_on = False
+        self.capture = None                 # the running hostinput.Capture
         root = self.root = tk.Tk()
         root.configure(background=DARK)
         root.resizable(False, False)        # the window follows the guest's screen size
@@ -600,6 +650,13 @@ class Window:
                               cursor="hand2", padx=6)
         self.sound.pack(side="right")
         self.sound.bind("<Button-1>", self.toggle_sound)
+        self.keys = tk.Label(self.bar, text=KEYBOARD, background=DARK, foreground=GRAY, font=("Segoe UI Symbol", 14),
+                             cursor="hand2", padx=6)
+        self.keys.pack(side="right")
+        self.keys.bind("<Button-1>", self.toggle_input)
+        self.keys.bind("<Enter>", lambda e: self.keys.configure(foreground=WHITE))
+        self.keys.bind("<Leave>", lambda e: self.color_keys())
+        root.bind("<Control-i>", self.toggle_input)
         hover(self.info)
         hover(self.zoom)
         self.sound.bind("<Enter>", lambda e: self.sound.configure(foreground=WHITE))
@@ -639,10 +696,12 @@ class Window:
     def select(self, view):
         if view is self.current:
             return
+        self.release_input()
         if self.current:
             self.current.hide()
         self.current = view
         view.show()
+        self.color_keys()
         self.root.title(f"{view.name} - labview")
         for v, (tab, dot, text, cross) in self.tabs.items():
             bg = DARK if v is view else STRIP
@@ -666,6 +725,7 @@ class Window:
         view.close()
 
     def close(self):
+        self.release_input()
         for v in self.views:
             v.close()
         self.views = []
@@ -708,6 +768,41 @@ class Window:
         self.color_sound()
         self.current.frame.set_sound(self.sound_on)
 
+    def color_keys(self):
+        self.keys.configure(foreground=DOT_WAITING if self.current.input_on else GRAY)
+
+    def toggle_input(self, _event=None):
+        """Allows input to the machine in front, or makes it view-only again."""
+        self.release_input()
+        view = self.current
+        view.set_input(not view.input_on)
+        if not view.input_on:
+            self.root.focus_force()
+        self.color_keys()
+
+    def capture_input(self):
+        """A click on a QEMU machine's picture: its keyboard and mouse from now on."""
+        view = self.current
+        frame = view.frame
+        if self.capture or not hostinput or not view.input_on or view.view or not frame.has_keys:
+            return
+        self.root.focus_force()
+
+        def mouse(dx, dy, buttons):
+            scale = 2 if self.half else 1
+            frame.send_mouse(dx * scale, dy * scale, buttons)
+
+        capture = hostinput.Capture(self.root.winfo_id(), frame.send_key, mouse)
+        if capture.active:
+            self.capture = capture
+            view.label.configure(cursor="none")
+
+    def release_input(self):
+        capture, self.capture = self.capture, None
+        if capture:
+            capture.stop()
+            self.current.label.configure(cursor="")
+
     def to_front(self):
         self.root.deiconify()
         self.root.attributes("-topmost", True)              # Windows lets no background program take the focus
@@ -722,6 +817,9 @@ class Window:
             for n in names:
                 self.open(n)
             self.to_front()
+        if self.capture and not (self.capture.active and self.current.frame.has_keys and
+                                 hostinput.in_front(self.root.winfo_id())):
+            self.release_input()
         self.current.refresh()
         for v in self.views:
             dot, color = self.tabs[v][1], v.dot()
@@ -729,12 +827,12 @@ class Window:
                 dot.configure(foreground=color)
         text = self.current.status()
         no_sound = "  -  no sound from this machine" if self.sound_on and text != STOPPED and not self.current.frame.has_sound else ""
-        self.status.configure(text=f"  {text}  -  view only{no_sound}")
+        self.status.configure(text=f"  {text}  -  {self.current.input_text()}{no_sound}")
         # A stopped machine turns the status bar red.
         stopped = text == STOPPED
         bg = RED if stopped else DARK
         if self.bar.cget("background") != bg:
-            for w in (self.bar, self.status, self.sound, self.zoom, self.info):
+            for w in (self.bar, self.status, self.keys, self.sound, self.zoom, self.info):
                 w.configure(background=bg)
             self.status.configure(foreground=WHITE if stopped else GRAY)
         self.root.after(66, self.refresh)                   # about 15 frames a second

@@ -1,0 +1,18 @@
+REGEDIT4
+
+; Settings for automated testing (AILegacyLab); labsetup.bat imports this.
+
+; No Welcome window, screen saver or mouse acceleration.
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Run]
+"Welcome"=-
+
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"ScreenSaveActive"="0"
+
+[HKEY_CURRENT_USER\Control Panel\Mouse]
+"MouseSpeed"="0"
+"MouseThreshold1"="0"
+"MouseThreshold2"="0"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run]
+"labagent"="\"C:\\WINDOWS\\labagent.exe\" COM1"

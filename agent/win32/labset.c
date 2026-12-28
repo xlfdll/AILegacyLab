@@ -156,7 +156,35 @@ static int set_volume(int percent)
     return 0;
 }
 
-/* ---- computer name and workgroup (Windows NT family) ---- */
+/* ---- computer name and workgroup ---- */
+
+/* Windows 9x keeps the network names in the registry (the key exists once
+ * networking is installed); the NT family has the workgroup in the LSA. */
+static const char net9x[] = "SYSTEM\\CurrentControlSet\\Services\\VxD\\VNETSUP";
+
+static int is_win9x(void)
+{
+#pragma warning(suppress: 4996)    /* GetVersion: "deprecated", but exists everywhere */
+    return (GetVersion() & 0x80000000) != 0;
+}
+
+static int net9x_value(const char *value, char *read, DWORD size, const char *write)
+{
+    HKEY key;
+    DWORD type;
+    LONG r;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, net9x, 0, KEY_ALL_ACCESS, &key) != ERROR_SUCCESS)
+        return 0;
+    if (write)
+        r = RegSetValueExA(key, value, 0, REG_SZ, (const BYTE *)write, (DWORD)lstrlenA(write) + 1);
+    else {
+        zero(read, (int)size);
+        size--;
+        r = RegQueryValueExA(key, value, NULL, &type, (BYTE *)read, &size);
+    }
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS;
+}
 
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
 typedef struct { ULONG Length; HANDLE Root; void *Name; ULONG Attributes; void *Sd, *Qos; } OBJATTR;
@@ -196,8 +224,11 @@ static int get_workgroup(char *name, int size, int *is_domain)
     LsaFreeFn release = (LsaFreeFn)advapi("LsaFreeMemory");
     LsaCloseFn done = (LsaCloseFn)advapi("LsaClose");
     PRIMARY_DOMAIN *d = NULL;
-    HANDLE h = open_lsa(LSA_VIEW);
+    HANDLE h;
     int n = 0;
+    if (is_win9x())
+        return net9x_value("Workgroup", name, (DWORD)size, NULL);
+    h = open_lsa(LSA_VIEW);
     if (!h)
         return 0;
     if (query(h, PRIMARY_DOMAIN_CLASS, (void **)&d) >= 0 && d) {
@@ -222,6 +253,12 @@ static int set_workgroup(const char *name)
     int n, member = 0;
     LONG r;
     HANDLE h;
+    if (is_win9x()) {
+        if (net9x_value("Workgroup", NULL, 0, name))
+            return 0;
+        out("labset: networking isn't installed, so there is no workgroup\r\n");
+        return 1;
+    }
     if (get_workgroup(old, sizeof(old), &member) && member) {
         out("labset: this machine is in a domain; not changed\r\n");
         return 1;
@@ -289,6 +326,10 @@ static int set_name(const char *name)
         wsprintfA(msg, "labset: the name was refused (error %lu)\r\n", GetLastError());
         out(msg);
         return 1;
+    }
+    if (is_win9x()) {
+        net9x_value("ComputerName", NULL, 0, name);
+        return 0;
     }
     if (!set_ex && RegOpenKeyExA(HKEY_LOCAL_MACHINE, tcpip, 0, KEY_ALL_ACCESS, &key) == ERROR_SUCCESS) {
         RegSetValueExA(key, "Hostname", 0, REG_SZ, (const BYTE *)name, (DWORD)lstrlenA(name) + 1);

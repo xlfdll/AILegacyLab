@@ -378,9 +378,9 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     SECURITY_ATTRIBUTES sa;
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
-    HANDLE out, rd;
+    HANDLE out = INVALID_HANDLE_VALUE, rd = INVALID_HANDLE_VALUE;
     DWORD waited = 0, code = 0, r;
-    int done = 0, timed_out = 0;
+    int done = 0, timed_out = 0, dos_shell = shell && g_win9x;
 
     GetTempPathA(MAX_PATH, temp_dir);
     if (!GetTempFileNameA(temp_dir, "lab", 0, temp)) { send_error("temporary file"); return; }
@@ -394,16 +394,30 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
         lstrcatA(full, " /c ");
         lstrcatA(full, cmdline);
         /* COMMAND.COM on Windows 9x is a DOS program and ignores the handles
-         * passed to it: redirect its output to the file in the command. */
-        if (g_win9x) { lstrcatA(full, " > "); lstrcatA(full, temp); }
+         * passed to it: redirect its output to the file in the command. It
+         * drops what goes beyond a DOS command line without a word. */
+        if (dos_shell) {
+            lstrcatA(full, " > ");
+            lstrcatA(full, temp);
+            if (lstrlenA(full) - lstrlenA(comspec) > 126) {
+                send_line("ERR command too long for COMMAND.COM (about 90 characters): use a batch file");
+                HeapFree(GetProcessHeap(), 0, full);
+                DeleteFileA(temp);
+                return;
+            }
+        }
         cmdline = full;
     }
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = NULL;
     sa.bInheritHandle = TRUE;
-    out = CreateFileA(temp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    rd = CreateFileA(temp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (out == INVALID_HANDLE_VALUE || rd == INVALID_HANDLE_VALUE) {
+    /* COMMAND.COM can't create a file that is open here: its output is read
+     * when it has ended. */
+    if (!dos_shell) {
+        out = CreateFileA(temp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        rd = CreateFileA(temp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (!dos_shell && (out == INVALID_HANDLE_VALUE || rd == INVALID_HANDLE_VALUE)) {
         send_error("temporary file");
         if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
         if (rd != INVALID_HANDLE_VALUE) CloseHandle(rd);
@@ -413,16 +427,19 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     }
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    si.hStdInput = NULL;
-    si.hStdOutput = out;
-    si.hStdError = out;
+    if (!dos_shell) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = NULL;
+        si.hStdOutput = out;
+        si.hStdError = out;
+    }
     job = job_create();
     if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, job ? CREATE_SUSPENDED : 0, NULL, NULL, &si, &pi)) {
         send_error("cannot start");
-        CloseHandle(out);
-        CloseHandle(rd);
+        if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+        if (rd != INVALID_HANDLE_VALUE) CloseHandle(rd);
         DeleteFileA(temp);
         if (job) CloseHandle(job);
         if (full) HeapFree(GetProcessHeap(), 0, full);
@@ -435,7 +452,7 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
         in_job = job_assign(job, pi.hProcess);
         ResumeThread(pi.hThread);
     }
-    CloseHandle(out);    /* the child has its own copy */
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);    /* the child has its own copy */
     while (!done) {
         r = WaitForSingleObject(pi.hProcess, 200);
         if (r == WAIT_OBJECT_0) done = 1;
@@ -445,7 +462,9 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
             WaitForSingleObject(pi.hProcess, 2000);
             timed_out = done = 1;
         }
-        for (;;) {    /* send what was written so far */
+        if (done && dos_shell)
+            rd = CreateFileA(temp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        while (rd != INVALID_HANDLE_VALUE) {    /* send what was written so far */
             DWORD got = 0;
             if (!ReadFile(rd, g_buf, CHUNK, &got, NULL) || !got) break;
             send_line("OUT %lu", got);
@@ -456,7 +475,7 @@ static void cmd_run(DWORD timeout, char *cmdline, int shell)
     if (job) CloseHandle(job);    /* without a kill-on-close limit: programs left running keep running */
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    CloseHandle(rd);
+    if (rd != INVALID_HANDLE_VALUE) CloseHandle(rd);
     DeleteFileA(temp);
     if (timed_out) send_line("TIMEOUT");
     else send_line("EXIT %lu", code);

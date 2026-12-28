@@ -1,0 +1,55 @@
+; Unattended setup of Windows 98 (AILegacyLab). labctl prepare fills in
+; {PRODUCT_KEY}, {COMPUTER_NAME} and {WORKGROUP} and puts this on the setup
+; floppy. Copy the floppy to C:\LABSETUP, then: setup C:\LABSETUP\msbatch.inf /is /im
+
+[BatchSetup]
+Version=3.0 (32-bit)
+SaveDate=01/01/99
+
+[Version]
+Signature="$CHICAGO$"
+AdvancedINF=2.5
+LayoutFile=layout.inf
+
+[Setup]
+Express=1
+InstallDir="C:\WINDOWS"
+InstallType=1
+ProductKey="{PRODUCT_KEY}"
+EBD=0
+ShowEula=0
+ChangeDir=0
+OptionalComponents=1
+Network=1
+System=0
+CCP=0
+CleanBoot=0
+Display=0
+PenWinWarning=0
+DevicePath=0
+TimeZone="Tokyo"
+Uninstall=0
+VRC=0
+NoPrompt2Boot=1
+
+[NameAndOrg]
+Name="Claude (AI)"
+Org="Xlfdll Workstation"
+Display=0
+
+[Network]
+ComputerName="{COMPUTER_NAME}"
+Workgroup="{WORKGROUP}"
+Description="{COMPUTER_NAME}"
+Display=0
+
+[OptionalComponents]
+
+[Install]
+AddReg=Lab.Reg
+
+[Lab.Reg]
+HKLM,%RunOnce%,labsetup,,"command.com /c C:\LABSETUP\labsetup.bat"
+
+[Strings]
+RunOnce="SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
