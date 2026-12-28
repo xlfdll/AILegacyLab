@@ -840,6 +840,8 @@ def cmd_run(args, shell=True):
     # No time limit: wait as long as the command runs (a silent command sends
     # nothing until it ends, and giving up early leaves its reply to the next
     # connection).
+    if not args.timeout and not ping(args.name, 30):     # waiting without a limit needs an agent that answers
+        raise LabError(f"the agent in {args.name} does not answer (labctl wait {args.name})")
     a = agent(args.name, timeout=args.timeout + 30 if args.timeout else None)
     try:
         a.send(f"{'SHELL' if shell else 'RUN'} {int((args.timeout or 0) * 1000)} {len(payload)}", payload)

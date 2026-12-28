@@ -211,9 +211,11 @@ port, and checks every command.
 - Windows XP (QEMU, `xp`): installed unattended, agent checked, sound working, backed up.
 - Windows 2000 Professional SP4 (QEMU, `w2k`, for testing): installed
   unattended with 2 CPUs (see [docs/vm-issues.md](docs/vm-issues.md)), agent
-  checked, backed up. Display left at setup's default. Sound not
-  checked yet: QEMU's SB16 is an ISA card without Plug and Play, which Windows
-  2000 may not find by itself.
+  checked, backed up. Automatic logon fixed to survive reboots (2026-12-27).
+  Display at setup's default, 640x480. Sound: QEMU's SB16 with Windows 2000's
+  own "Sound Blaster 16 or AWE32 or compatible (WDM)" driver, added by hand
+  (see [docs/vm-issues.md](docs/vm-issues.md)); playback checked by recording
+  (`start --record`).
 - Windows XP (VirtualBox, `xpvb`, for development): installed unattended
   (about 6 minutes), Guest Additions 7.2.24 installed (1024x768, 32-bit
   color; XP's own display check accepted with labclick), balloon tips off,
@@ -249,7 +251,7 @@ port, and checks every command.
 | `agent/win32/labclick.c` | Guest tool: moves the mouse and clicks (`labctl click`), for dialogs the keyboard can't reach. XP setup puts it in the Windows folder. |
 | `agent/win32/labdrv.c` | Guest tool: installs a driver (.inf) for a device without the wizard (Windows 2000 and later). |
 | `setup/xp/` | Unattended setup of Windows XP: answer file and first-logon script. |
-| `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script and its registry settings. |
+| `setup/w2k/` | Unattended setup of Windows 2000: answer file, first-logon script, its registry settings, and `labautologon.reg` (imported at every logon). |
 | `docs/vm-issues.md` | Problems of particular systems in QEMU and VirtualBox, and their workarounds. |
 | `agent/win32/labagent.c`, `build.cmd` | The guest agent. |
 | `tools/setpever.c` | Marks built files as needing Windows NT 3.10 (as in ECWToolkit). |

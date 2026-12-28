@@ -10,9 +10,21 @@ REGEDIT4
 "DefaultPassword"=""
 "AutoLogonCount"=-
 
+; Windows 2000 takes the blank password for none and turns AutoAdminLogon off
+; after each automatic logon: set it again at every logon (labautologon.reg).
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run]
+"labautologon"="regedit /s C:\\WINNT\\labautologon.reg"
+
 ; No Getting Started window, tips, screen saver or error dialogs to wait on.
 [HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Tips]
 "Show"=dword:00000000
+
+; The Getting Started window, and the "Click on the Start Button" balloon.
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Tips]
+"Show"=dword:00000000
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer]
+"NoStartBanner"=dword:00000001
 
 [HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\Setup\Welcome]
 "srvwiz"=dword:00000000

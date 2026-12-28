@@ -5,6 +5,7 @@ rem shutdown command, so the host waits for the agent and shuts down through it
 rem (labctl wait, then labctl stop). The finished disk is the clean state.
 
 regedit /s A:\labsetup.reg
+copy /y A:\labautologon.reg %SystemRoot%\labautologon.reg
 
 rem labclick: clicks for dialogs the keyboard can't reach (labctl click).
 copy /y A:\labclick.exe %SystemRoot%\labclick.exe

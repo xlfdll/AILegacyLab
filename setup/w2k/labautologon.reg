@@ -1,0 +1,8 @@
+REGEDIT4
+
+; Imported at every logon (Run key, from labsetup.reg): Windows 2000 turns
+; AutoAdminLogon off after each automatic logon when the password is blank.
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon]
+"AutoAdminLogon"="1"
+"DefaultUserName"="Administrator"
+"DefaultPassword"=""

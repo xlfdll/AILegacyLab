@@ -17,6 +17,22 @@ Windows 2000 guest it filled QEMU's log with `Invalid audio settings:
 frequency=705600`; on XP its driver installs but the card never gets an
 interrupt. No profile uses it.
 
+### QEMU: floating-point results differ from real CPUs
+
+- What it looks like: a program that should give byte-identical output on
+  every machine gives a different, but consistent, result in QEMU. Seen with
+  XDMIDI's ECW synth (VC++ 2008 x87 code, double-precision mixing stored as
+  float): Windows 2000 and Windows XP in QEMU agree with each other, while
+  the same exe on the host and in VirtualBox (which runs on the real CPU)
+  agree with the SSE2 build.
+- Cause: QEMU (TCG) emulates the x87 floating-point unit in software, and its
+  results for ordinary arithmetic don't always match real hardware bit for
+  bit (most likely the precision control Windows sets isn't applied the same
+  way). Not the guest system: two systems gave the same output.
+- What to do: compare bit-exact output only from a VirtualBox machine (real
+  CPU) or the host. In QEMU, check that output is plausible, not identical.
+  Integer-only code (XDMIDI's FM synth) was identical everywhere.
+
 ### VirtualBox: the serial port (labagent's connection)
 
 - Its TCP server mode (`--uart-mode1 tcpserver PORT`) listens on every network
@@ -77,6 +93,51 @@ Other things found on the way:
   `ocgen.log` in `C:\WINNT`. 7-Zip on the host reads them straight from the
   stopped machine's `.qcow2` (`7z e disk.qcow2 WINNT/comsetup.log`). Every
   graphical pass starts these logs over.
+
+### QEMU: sound (SB16)
+
+- What it looks like: no sound device after setup. Every `wave`/`midi` entry
+  under `Drivers32` is empty, and programs can't open audio.
+- Cause: QEMU's SB16 is an ISA card without Plug and Play, so Windows 2000
+  doesn't find it on its own.
+- Fix: Add/Remove Hardware (`rundll32 shell32.dll,Control_RunDLL hdwwiz.cpl`)
+  > Add/Troubleshoot a device > Add a new device > No, I want to select the
+  hardware from a list > Sound, video and game controllers > Creative
+  Technology Ltd. > Sound Blaster 16 or AWE32 or compatible (WDM). The driver's
+  default resources (port 220, IRQ 5, DMA 1 and 5) match QEMU's card, its files
+  are already on the disk (no CD needed), and no restart is needed. Afterwards
+  `Drivers32` has `wave`/`midi`/`mixer` = `wdmaud.drv`, and a volume icon
+  appears in the tray.
+- Checked by recording (`labctl start w2k --record FILE.wav`): Windows'
+  startup sound, then XDMIDI playing, without dropouts, at about a quarter of
+  the level of a host render (the driver's default mixer levels). The FM synth
+  played at about half speed, because QEMU's emulated Pentium III is too slow
+  for it; that's the emulator, not the sound card.
+- Not used: ES1370 (see "QEMU: ES1370 sound card"). AC97 not tried on
+  Windows 2000.
+- QEMU's WAV recorder writes only while the guest plays, and a forced `stop`
+  leaves the header's sizes at 0: the samples are intact (44.1 kHz, 16-bit,
+  stereo after the 44-byte header).
+
+### Any engine: automatic logon turns itself off
+
+- What it looks like: a machine that logged on by itself before stops at the
+  logon box on a later boot, so labagent never starts and `labctl wait` times
+  out. In the registry, `Winlogon\AutoAdminLogon` is back to `0`.
+- Cause: Windows 2000 takes the blank `DefaultPassword` for a missing one and
+  turns AutoAdminLogon off after each automatic logon (there was no
+  `AutoLogonCount`). So the first boot after setup logs on, the next doesn't.
+- Fix: `setup/w2k` puts `labautologon.reg` in the Windows folder and a Run
+  entry that imports it at every logon, setting AutoAdminLogon back to `1`.
+  Machines installed before 2026-12-27 got it by hand.
+- Also seen on that boot: the Getting Started window and the "Click on the
+  Start Button" balloon. Their switches are
+  `HKCU\...\CurrentVersion\Explorer\Tips\Show=0` and the Explorer policy
+  `NoStartBanner=1`, now in `labsetup.reg`.
+- Watch for: a `labctl` command left waiting on the machine's serial port
+  (a stuck background command) also makes `wait` fail, because QEMU's serial
+  port takes one connection at a time. Look at the screen before suspecting
+  the agent.
 
 ## Windows XP
 
