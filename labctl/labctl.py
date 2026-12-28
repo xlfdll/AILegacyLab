@@ -159,13 +159,22 @@ def save_json(file, data):
         f.write("\n")
 
 
+WATCH_ONLY = False      # labview sets this: it must not clean up after a machine (see run_state)
+
+
 def run_state(name):
+    """The running machine's state, or None. Finding that a machine has shut
+    down by itself, it cleans up: the run file, and a VirtualBox machine's
+    throwaway changes. Not in labview, which polls all the time and would do
+    it at the same moment as labctl stop (restoring a snapshot twice fails)."""
     try:
         with open(path("run", name + ".json"), encoding="utf-8") as f:
             st = json.load(f)
     except FileNotFoundError:
         return None
     if not pid_alive(st["pid"], st.get("started")):
+        if WATCH_ONLY:
+            return None
         os.remove(path("run", name + ".json"))
         if st.get("engine") == "vbox" and not st.get("keep"):
             try:                                  # the guest shut down by itself: discard its changes
@@ -1043,10 +1052,14 @@ def cmd_get(args):
 
 
 def cmd_view(args):
-    """Opens labview (a view-only window on the machine's screen), or with
-    --vnc, an installed VNC viewer (which can also send keys and clicks).
-    labview also works on a stopped machine: it shows it once it starts."""
-    m = load_machine(args.name)
+    """Opens labview (a view-only window with a tab for each machine; an open
+    one gets the new tabs), or with --vnc, an installed VNC viewer (which can
+    also send keys and clicks). labview also works on a stopped machine: it
+    shows it once it starts."""
+    machines = [load_machine(n) for n in args.names]
+    m, args.name = machines[0], args.names[0]
+    if (args.rdp or args.vnc) and len(machines) > 1:
+        raise LabError("--vnc and --rdp open one machine at a time")
     if args.rdp:
         st = running(args.name)
         if st.get("engine") != "vbox":
@@ -1087,15 +1100,16 @@ def cmd_view(args):
                 py = w
                 break
         flags = subprocess.CREATE_NO_WINDOW if not py.lower().endswith("pythonw.exe") else subprocess.DETACHED_PROCESS
-    subprocess.Popen([py, "-I", os.path.join(here, "labview.py"), args.name, "--interval", str(args.interval),
-                      "--zoom", str(args.zoom)],
+    subprocess.Popen([py, "-I", os.path.join(here, "labview.py"), *args.names, "--interval", str(args.interval),
+                      "--zoom", str(args.zoom)] + (["--new-window"] if args.new_window else []),
                      close_fds=True, creationflags=flags)
-    st = run_state(args.name)
-    if st and st.get("engine") == "vbox":
-        how = "live over RDP" if vbox.info(path, args.name).get("vrde") == "on" else "screenshots"
-    else:
-        how = ("live over VNC" if st.get("vnc") else "screenshots") if st else "it shows the machine once it starts"
-    print(f"Opened labview on {args.name} ({how}).")
+    for name in args.names:
+        st = run_state(name)
+        if st and st.get("engine") == "vbox":
+            how = "live over RDP" if vbox.info(path, name).get("vrde") == "on" else "screenshots"
+        else:
+            how = ("live over VNC" if st.get("vnc") else "screenshots") if st else "it shows the machine once it starts"
+        print(f"Opened labview on {name} ({how}).")
 
 
 def cmd_screen(args):
@@ -1373,9 +1387,10 @@ def main(argv=None):
     p = add("putdir", cmd_putdir, "copy a folder tree into the guest"); p.add_argument("name"); p.add_argument("local"); p.add_argument("remote")
     p.add_argument("--exclude", action="append", metavar="PATTERN", help="skip files and folders whose name matches (repeatable)")
     p = add("get", cmd_get, "copy a file out of the guest"); p.add_argument("name"); p.add_argument("remote"); p.add_argument("local", nargs="?")
-    p = add("view", cmd_view, "watch a machine's screen in a window (view only)")
-    p.add_argument("name"); p.add_argument("--interval", type=float, default=1, help="seconds between screenshots without VNC")
+    p = add("view", cmd_view, "watch machines' screens in a window with tabs (view only)")
+    p.add_argument("names", nargs="+", metavar="name"); p.add_argument("--interval", type=float, default=1, help="seconds between screenshots without VNC")
     p.add_argument("--zoom", type=float, choices=[0.5, 1.0], default=1.0, help="start at 0.5x or 1x")
+    p.add_argument("--new-window", action="store_true", help="open another window instead of adding tabs to the open one")
     p.add_argument("--vnc", action="store_true", help="open an installed VNC viewer instead (it can send input)")
     p.add_argument("--rdp", action="store_true", help="VirtualBox: open Remote Desktop Connection instead (it can send input)")
     p = add("screen", cmd_screen, "save a screenshot (PNG)"); p.add_argument("name"); p.add_argument("file", nargs="?")

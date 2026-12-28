@@ -78,8 +78,9 @@ labctl exec NAME "PROGRAM ARGS" [--timeout S]   the same without the shell (up t
 labctl launch NAME "PROGRAM"        start a program, don't wait (GUI programs)
 labctl put NAME LOCAL REMOTE | get NAME REMOTE [LOCAL]
 labctl putdir NAME LOCALDIR REMOTEDIR [--exclude PATTERN ...]   copy a folder tree in
-labctl view NAME [--vnc | --rdp]    watch the screen in a window (view only);
-                                    --vnc (QEMU) / --rdp (VirtualBox) open an interactive viewer
+labctl view NAME [NAME ...] [--new-window]   watch the screens in a window with tabs (view only)
+labctl view NAME --vnc | --rdp
+                                    open an interactive viewer (--vnc: QEMU, --rdp: VirtualBox)
 labctl screen NAME [FILE.png]
 labctl click NAME X Y [left|right|double|move]   click at a screenshot position (labclick in the guest)
 labctl key NAME ctrl-alt-delete ret ...
@@ -117,7 +118,17 @@ password, so nothing else should reach it.
 `labctl view NAME` opens **labview** (also on a stopped machine: it picks
 the machine up whenever it starts, and turns its status bar red when it stops), a small window that shows the
 machine's screen and never sends it any input, so it can stay open while
-setups and tests run. VirtualBox machines are shown live over VirtualBox's
+setups and tests run.
+
+Each machine has a tab, with a dot that is green while the machine runs, red
+when it has stopped and yellow while labview connects. `labctl view` adds its
+machines to the labview that is already open (`--new-window` opens another),
+and the + button lists the rest. Ctrl+Tab and Ctrl+Shift+Tab switch tabs;
+Ctrl+W, a tab's x or a middle click closes one. Only the tab in front is
+refreshed. Later `labctl view` commands reach the open window through a
+127.0.0.1 port, noted in `run\labview.port`.
+
+VirtualBox machines are shown live over VirtualBox's
 RDP server (127.0.0.1, port 3400 plus the machine's slot, no password):
 labview hosts Windows' own Remote Desktop control (mstscax.dll, through
 ATL) with its window disabled, so no keys or clicks reach the guest. It asks

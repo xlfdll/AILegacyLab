@@ -1,6 +1,11 @@
-"""labview - shows a lab machine's screen in a window, without disturbing it.
+"""labview - shows lab machines' screens in a window, without disturbing them.
 
-    labview NAME [--interval SECONDS] [--zoom 0.5|1]
+    labview NAME [NAME ...] [--interval SECONDS] [--zoom 0.5|1] [--new-window]
+
+Each machine has a tab. If labview is already open, the machines are added to
+that window (--new-window opens another one). Only the tab in front is
+refreshed; the others wait. Ctrl+Tab and Ctrl+Shift+Tab switch tabs, Ctrl+W
+closes one.
 
 It watches live over VNC when the machine has it (machines started by
 labctl after VNC was added), and otherwise refreshes a screenshot taken
@@ -10,6 +15,7 @@ mouse input to the machine. Python standard library only (tkinter).
 
 import argparse
 import os
+import queue
 import socket
 import struct
 import sys
@@ -25,7 +31,9 @@ try:
 except (ImportError, OSError):
     rdpview = None
 
-BANNER = ("labview - Watch the Screen of an AI Legacy Lab Machine\n"
+labctl.WATCH_ONLY = True
+
+BANNER = ("labview - Watch the Screens of AI Legacy Lab Machines\n"
           "Version 1.0\n"
           "(C) 2026 Xlfdll Workstation")
 
@@ -42,6 +50,25 @@ class Frame:
         self.status = "connecting..."
         self.done = False
         self.rdp = None                # VirtualBox: (port, width, height) of a live RDP view
+        self.visible = threading.Event()    # set while the machine's tab is in front
+        self.sock = None               # VNC connection, to end the reader when the tab closes
+
+    def close(self):
+        self.done = True
+        self.visible.set()
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def wait_visible(self, name):
+        """Waits while the tab is hidden. False if the machine stopped or the
+        tab closed meanwhile."""
+        while not self.visible.wait(1):
+            if not labctl.run_state(name):
+                return False
+        return not self.done
 
 
 # ---- VNC (RFB 3.8, view-only) ------------------------------------------------
@@ -56,8 +83,16 @@ def recv_exact(sock, n):
     return bytes(data)
 
 
-def vnc_reader(port, frame):
-    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+def vnc_reader(name, port, frame):
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        frame.sock = sock
+        try:
+            vnc_session(name, sock, frame)
+        finally:
+            frame.sock = None
+
+
+def vnc_session(name, sock, frame):
     sock.settimeout(None)
     if not recv_exact(sock, 12).startswith(b"RFB "):
         raise ConnectionError("not a VNC server")
@@ -78,6 +113,7 @@ def vnc_reader(port, frame):
     with frame.lock:
         frame.width, frame.height = w, h
         frame.bgrx = bytearray(w * h * 4)
+        frame.png = None                                    # an earlier run may have used screenshots
         frame.status = "live (VNC)"
     sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
     while not frame.done:
@@ -103,6 +139,10 @@ def vnc_reader(port, frame):
                         frame.dirty = True
                 else:
                     raise ConnectionError(f"unexpected VNC encoding {enc}")
+            # The server sends changes only when asked, so a hidden tab just
+            # doesn't ask; the next request brings everything that changed.
+            if not frame.wait_visible(name):
+                return
             with frame.lock:
                 w, h = frame.width, frame.height
             sock.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, w, h))
@@ -115,7 +155,6 @@ def vnc_reader(port, frame):
             recv_exact(sock, struct.unpack(">3xI", recv_exact(sock, 7))[0])
         else:
             raise ConnectionError(f"unexpected VNC message {kind}")
-    sock.close()
 
 
 # ---- screenshots through QMP ----------------------------------------------------
@@ -150,7 +189,7 @@ def rdp_reader(name, frame):
 def screendump_reader(name, frame, interval):
     png = labctl.path("out", f"{name}-labview.png")
     try:
-        while not frame.done and labctl.run_state(name):
+        while frame.wait_visible(name) and labctl.run_state(name):
             try:
                 labctl.screenshot(name, png)
                 vb = (labctl.run_state(name) or {}).get("engine") == "vbox"
@@ -254,185 +293,403 @@ def machine_info(name):
     return "\n".join(lines)
 
 
-# ---- the window -------------------------------------------------------------------
+# ---- one machine's tab -------------------------------------------------------------
 
-def run_window(name, frame, half=False):
-    root = tk.Tk()
-    root.title(f"{name} - labview")
-    root.configure(background="#202020")
-    root.resizable(False, False)        # the window follows the guest's screen size
-    label = tk.Label(root, background="#202020", borderwidth=0)
-    label.pack()
-    bar = tk.Frame(root, background="#202020")
-    bar.pack(fill="x")
-    status = tk.Label(bar, anchor="w", background="#202020", foreground="#a0a0a0", font=("Segoe UI", 9))
-    status.pack(side="left", fill="x", expand=True)
-    info = tk.Label(bar, text="\u24d8", background="#202020", foreground="#a0a0a0", font=("Segoe UI", 11),
-                    cursor="hand2", padx=6)
-    info.pack(side="right")
-    zoom = tk.Label(bar, text="0.5x" if half else "1x", background="#202020", foreground="#a0a0a0", font=("Segoe UI", 9, "bold"),
-                    cursor="hand2", padx=6)
-    zoom.pack(side="right")
+STOPPED = "the machine has stopped"
+DARK, STRIP, GRAY, WHITE, RED = "#202020", "#303030", "#a0a0a0", "#ffffff", "#a01c1c"
+DOT_RUNNING, DOT_STOPPED, DOT_WAITING = "#4cc261", "#e05050", "#c0a040"
 
-    def show_info(_event=None):
-        try:
-            text = machine_info(name)
-        except (OSError, labctl.LabError) as e:
-            text = str(e)
-        messagebox.showinfo(f"{name} - Machine Specs", text, parent=root)
 
-    info.bind("<Button-1>", show_info)
-    info.bind("<Enter>", lambda e: info.configure(foreground="#ffffff"))
-    info.bind("<Leave>", lambda e: info.configure(foreground="#a0a0a0"))
-    image = {"photo": None, "full": None, "half": half}
-    live = {"view": None, "holder": None, "key": None, "retry": 0.0, "tick": 0}
+def hover(widget, normal=GRAY):
+    widget.bind("<Enter>", lambda e: widget.configure(foreground=WHITE))
+    widget.bind("<Leave>", lambda e: widget.configure(foreground=normal))
 
-    def rdp_size():
-        _, w, h = live["key"]
-        return (w // 2, h // 2) if image["half"] else (w, h)
 
-    def rdp_open(key):
-        live["key"] = key
-        w, h = rdp_size()
-        holder = tk.Frame(root, width=w, height=h, background="#000000")
-        label.pack_forget()
-        holder.pack(before=bar)
-        root.update_idletasks()
+class MachineView:
+    """A machine's picture (VNC, screenshots or RDP) and the thread that reads it."""
+
+    def __init__(self, window, name, interval):
+        self.window, self.name, self.interval = window, name, interval
+        self.frame = Frame()
+        self.area = tk.Frame(window.body, background=DARK)
+        self.label = tk.Label(self.area, background=DARK, borderwidth=0)
+        self.label.pack()
+        self.photo = self.full = None
+        self.view = self.holder = self.key = None       # the live RDP picture
+        self.retry, self.ticks = 0.0, 0
+        threading.Thread(target=self.reader, daemon=True).start()
+
+    def reader(self):
+        """Watches the machine for as long as the tab is open: when it stops,
+        waits for it to start again and picks it up (VNC or screenshots,
+        whichever that run has)."""
+        name, frame = self.name, self.frame
+        while not frame.done:
+            st = labctl.run_state(name)
+            if not st:
+                with frame.lock:
+                    frame.status = STOPPED
+                time.sleep(1)
+                continue
+            try:
+                if st.get("vnc"):
+                    vnc_reader(name, st["vnc"], frame)
+                elif st.get("engine") == "vbox" and rdpview and rdp_reader(name, frame):
+                    pass
+                else:
+                    screendump_reader(name, frame, self.interval)
+            except (OSError, ConnectionError) as e:
+                time.sleep(1)
+                if not frame.done and labctl.run_state(name):   # still running: VNC may not be up yet
+                    with frame.lock:
+                        frame.status = f"reconnecting ({e.__class__.__name__})"
+            time.sleep(0.5)
+
+    def status(self):
+        with self.frame.lock:
+            return self.frame.status
+
+    def dot(self):
+        text = self.status()
+        return DOT_STOPPED if text == STOPPED else DOT_WAITING if text.startswith(("connecting", "reconnecting", "RDP:")) else DOT_RUNNING
+
+    def show(self):
+        self.area.pack()
+        self.set_zoom()                                     # it may have changed while hidden
+        self.frame.visible.set()
+
+    def hide(self):
+        self.frame.visible.clear()
+        self.area.pack_forget()
+
+    def close(self):
+        self.frame.close()
+        self.rdp_close()
+        self.area.destroy()
+
+    def draw(self, full):
+        """Shows a full-size image at the current zoom (1x or 0.5x)."""
+        self.full = full
+        self.photo = full.subsample(2, 2) if self.window.half else full
+        self.label.configure(image=self.photo)
+
+    def set_zoom(self):
+        if self.view:
+            w, h = self.rdp_size()
+            self.holder.configure(width=w, height=h)
+            self.view.resize(w, h)
+        if self.full is not None:
+            self.draw(self.full)
+
+    def rdp_size(self):
+        _, w, h = self.key
+        return (w // 2, h // 2) if self.window.half else (w, h)
+
+    def rdp_open(self, key):
+        self.key = key
+        w, h = self.rdp_size()
+        holder = tk.Frame(self.area, width=w, height=h, background="#000000")
+        self.label.pack_forget()
+        holder.pack()
+        self.window.root.update_idletasks()
         try:
             view = rdpview.RdpView(holder.winfo_id(), w, h)
             view.connect("127.0.0.1", key[0], key[1], key[2])
         except OSError as e:
             holder.destroy()
-            label.pack(before=bar)
-            live["retry"] = time.time() + 5
-            with frame.lock:
-                frame.status = f"RDP: {e}"
+            self.label.pack()
+            self.retry = time.time() + 5
+            with self.frame.lock:
+                self.frame.status = f"RDP: {e}"
             return
-        live["view"], live["holder"] = view, holder
+        self.view, self.holder = view, holder
 
-    def rdp_close():
-        if live["view"]:
-            _, w, h = live["key"]
-            live["view"].close()
-            live["holder"].destroy()
-            show(tk.PhotoImage(width=w, height=h))          # keep the window's size, blank
-            label.pack(before=bar)
-        live["view"] = live["holder"] = live["key"] = None
+    def rdp_close(self):
+        if self.view:
+            _, w, h = self.key
+            self.view.close()
+            self.holder.destroy()
+            self.draw(tk.PhotoImage(width=w, height=h))     # keep the window's size, blank
+            self.label.pack()
+        self.view = self.holder = self.key = None
 
-    def show(full):
-        """Shows a full-size image at the current zoom (1x or 0.5x)."""
-        image["full"] = full
-        image["photo"] = full.subsample(2, 2) if image["half"] else full
-        label.configure(image=image["photo"])
-
-    def toggle_zoom(_event=None):
-        image["half"] = not image["half"]
-        zoom.configure(text="0.5x" if image["half"] else "1x")
-        if live["view"]:
-            w, h = rdp_size()
-            live["holder"].configure(width=w, height=h)
-            live["view"].resize(w, h)
-        if image["full"] is not None:
-            show(image["full"])
-
-    zoom.bind("<Button-1>", toggle_zoom)
-    zoom.bind("<Enter>", lambda e: zoom.configure(foreground="#ffffff"))
-    zoom.bind("<Leave>", lambda e: zoom.configure(foreground="#a0a0a0"))
-
-    def refresh():
+    def refresh(self):
+        """Brings the picture up to date (only called for the tab in front)."""
+        frame = self.frame
         with frame.lock:
             want = frame.rdp
-        if want and want != live["key"] and live["view"]:
-            rdp_close()                                     # screen mode or port changed
-        if want and not live["view"] and time.time() >= live["retry"]:
-            rdp_open(want)
-        elif not want and live["view"]:
-            rdp_close()
-        live["tick"] += 1
-        if live["view"] and live["tick"] % 15 == 0 and live["view"].connected() == 0:
-            rdp_close()                                     # dropped: try again shortly
-            live["retry"] = time.time() + 3
+        if want and want != self.key and self.view:
+            self.rdp_close()                                # screen mode or port changed
+        if want and not self.view and time.time() >= self.retry:
+            self.rdp_open(want)
+        elif not want and self.view:
+            self.rdp_close()
+        self.ticks += 1
+        if self.view and self.ticks % 15 == 0 and self.view.connected() == 0:
+            self.rdp_close()                                # dropped: try again shortly
+            self.retry = time.time() + 3
         with frame.lock:
             dirty, frame.dirty = frame.dirty, False
-            text = frame.status
-            if dirty and frame.png is None and frame.width:
-                w, h, bgrx = frame.width, frame.height, bytes(frame.bgrx)
-            else:
-                w = h = 0
-                bgrx = None
             png = frame.png if dirty else None
+            bgrx = None
+            if dirty and not png and frame.width:
+                w, h, bgrx = frame.width, frame.height, bytes(frame.bgrx)
         if bgrx:
             rgb = bytearray(w * h * 3)
             rgb[0::3] = bgrx[2::4]
             rgb[1::3] = bgrx[1::4]
             rgb[2::3] = bgrx[0::4]
-            show(tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + bytes(rgb), format="PPM"))
+            self.draw(tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + bytes(rgb), format="PPM"))
         elif png:
             try:
-                show(tk.PhotoImage(file=png))
+                self.draw(tk.PhotoImage(file=png))
             except tk.TclError:
                 pass                                        # file being written: next time
-        status.configure(text=f"  {text}  -  view only")
-        # A stopped machine turns the status bar red.
-        stopped = text == "the machine has stopped"
-        bg = "#a01c1c" if stopped else "#202020"
-        if bar.cget("background") != bg:
-            for w in (bar, status, zoom, info):
+
+
+# ---- the window -------------------------------------------------------------------
+
+class Window:
+    def __init__(self, names, interval, half, requests):
+        self.interval, self.half, self.requests = interval, half, requests
+        self.views, self.tabs, self.current = [], {}, None
+        root = self.root = tk.Tk()
+        root.configure(background=DARK)
+        root.resizable(False, False)        # the window follows the guest's screen size
+        self.strip = tk.Frame(root, background=STRIP)
+        self.strip.pack(fill="x")
+        self.plus = tk.Label(self.strip, text="+", background=STRIP, foreground=GRAY, font=("Segoe UI", 12),
+                             cursor="hand2", padx=10)
+        self.plus.pack(side="left")
+        self.plus.bind("<Button-1>", self.show_menu)
+        hover(self.plus)
+        self.body = tk.Frame(root, background=DARK)
+        self.body.pack()
+        self.bar = tk.Frame(root, background=DARK)
+        self.bar.pack(fill="x")
+        self.status = tk.Label(self.bar, anchor="w", background=DARK, foreground=GRAY, font=("Segoe UI", 9))
+        self.status.pack(side="left", fill="x", expand=True)
+        self.info = tk.Label(self.bar, text="\u24d8", background=DARK, foreground=GRAY, font=("Segoe UI", 11),
+                             cursor="hand2", padx=6)
+        self.info.pack(side="right")
+        self.info.bind("<Button-1>", self.show_info)
+        self.zoom = tk.Label(self.bar, text="0.5x" if half else "1x", background=DARK, foreground=GRAY,
+                             font=("Segoe UI", 9, "bold"), cursor="hand2", padx=6)
+        self.zoom.pack(side="right")
+        self.zoom.bind("<Button-1>", self.toggle_zoom)
+        hover(self.info)
+        hover(self.zoom)
+        root.bind("<Control-Tab>", lambda e: self.step(1))
+        root.bind("<Control-Shift-Tab>", lambda e: self.step(-1))
+        root.bind("<Control-w>", lambda e: self.close_tab(self.current))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        for n in names:
+            self.open(n, select=False)
+        self.select(self.views[0])
+
+    def open(self, name, select=True):
+        """Adds a machine's tab, or finds the one it has."""
+        view = next((v for v in self.views if v.name == name), None)
+        if not view:
+            view = MachineView(self, name, self.interval)
+            self.views.append(view)
+            tab = tk.Frame(self.strip, background=STRIP, cursor="hand2")
+            dot = tk.Label(tab, text="\u25cf", background=STRIP, foreground=DOT_WAITING, font=("Segoe UI", 8), padx=6)
+            text = tk.Label(tab, text=name, background=STRIP, foreground=GRAY, font=("Segoe UI", 9), pady=5)
+            cross = tk.Label(tab, text="\u00d7", background=STRIP, foreground=GRAY, font=("Segoe UI", 11), padx=6)
+            for w in (dot, text, cross):
+                w.pack(side="left")
+            for w in (tab, dot, text):
+                w.bind("<Button-1>", lambda e, v=view: self.select(v))
+            for w in (tab, dot, text, cross):
+                w.bind("<Button-2>", lambda e, v=view: self.close_tab(v))
+            cross.bind("<Button-1>", lambda e, v=view: self.close_tab(v))
+            hover(cross)
+            tab.pack(side="left", before=self.plus)
+            self.tabs[view] = (tab, dot, text, cross)
+        if select:
+            self.select(view)
+
+    def select(self, view):
+        if view is self.current:
+            return
+        if self.current:
+            self.current.hide()
+        self.current = view
+        view.show()
+        self.root.title(f"{view.name} - labview")
+        for v, (tab, dot, text, cross) in self.tabs.items():
+            bg = DARK if v is view else STRIP
+            for w in (tab, dot, text, cross):
                 w.configure(background=bg)
-            status.configure(foreground="#ffffff" if stopped else "#a0a0a0")
-        if not frame.done:
-            root.after(66, refresh)                         # about 15 frames a second
+            text.configure(foreground=WHITE if v is view else GRAY)
 
-    def close():
-        frame.done = True
-        rdp_close()
-        root.destroy()
+    def step(self, by):
+        self.select(self.views[(self.views.index(self.current) + by) % len(self.views)])
+        return "break"
 
-    root.protocol("WM_DELETE_WINDOW", close)
-    refresh()
-    root.mainloop()
+    def close_tab(self, view):
+        if len(self.views) == 1:
+            self.close()
+            return
+        i = self.views.index(view)
+        self.views.remove(view)
+        if view is self.current:
+            self.select(self.views[min(i, len(self.views) - 1)])
+        self.tabs.pop(view)[0].destroy()
+        view.close()
+
+    def close(self):
+        for v in self.views:
+            v.close()
+        self.views = []
+        self.root.destroy()
+
+    def show_menu(self, _event=None):
+        """The + button: the machines that have no tab yet."""
+        menu = tk.Menu(self.root, tearoff=False)
+        shown = {v.name for v in self.views}
+        try:
+            names = sorted(f[:-5] for f in os.listdir(labctl.path("machines")) if f.endswith(".json"))
+        except OSError:
+            names = []
+        for n in names:
+            if n not in shown:
+                menu.add_command(label=n + ("  (running)" if labctl.run_state(n) else ""), command=lambda n=n: self.open(n))
+        if menu.index("end") is None:
+            menu.add_command(label="Every machine is open", state="disabled")
+        menu.tk_popup(self.plus.winfo_rootx(), self.plus.winfo_rooty() + self.plus.winfo_height())
+
+    def show_info(self, _event=None):
+        name = self.current.name
+        try:
+            text = machine_info(name)
+        except (OSError, labctl.LabError) as e:
+            text = str(e)
+        messagebox.showinfo(f"{name} - Machine Specs", text, parent=self.root)
+
+    def toggle_zoom(self, _event=None):
+        self.half = not self.half
+        self.zoom.configure(text="0.5x" if self.half else "1x")
+        self.current.set_zoom()
+
+    def to_front(self):
+        self.root.deiconify()
+        self.root.attributes("-topmost", True)              # Windows lets no background program take the focus
+        self.root.after(200, lambda: self.root.attributes("-topmost", False))
+
+    def refresh(self):
+        while True:                                         # machines from later "labctl view" commands
+            try:
+                names = self.requests.get_nowait()
+            except queue.Empty:
+                break
+            for n in names:
+                self.open(n)
+            self.to_front()
+        self.current.refresh()
+        for v in self.views:
+            dot, color = self.tabs[v][1], v.dot()
+            if dot.cget("foreground") != color:
+                dot.configure(foreground=color)
+        text = self.current.status()
+        self.status.configure(text=f"  {text}  -  view only")
+        # A stopped machine turns the status bar red.
+        stopped = text == STOPPED
+        bg = RED if stopped else DARK
+        if self.bar.cget("background") != bg:
+            for w in (self.bar, self.status, self.zoom, self.info):
+                w.configure(background=bg)
+            self.status.configure(foreground=WHITE if stopped else GRAY)
+        self.root.after(66, self.refresh)                   # about 15 frames a second
+
+    def run(self):
+        self.refresh()
+        self.root.mainloop()
+
+
+# ---- one window for every "labctl view" ---------------------------------------------
+
+HELLO = "labview 1"         # first line of a request and of its answer
+
+
+def port_file():
+    return labctl.path("run", "labview.port")
+
+
+def hand_over(names):
+    """Asks an open labview to show the machines. False if none is open."""
+    try:
+        with open(port_file()) as f:
+            port = int(f.read())
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+            c.sendall((HELLO + "\n" + " ".join(names) + "\n").encode())
+            return c.makefile("r").readline().strip() == HELLO
+    except (OSError, ValueError):
+        return False
+
+
+def listen(requests):
+    """Takes machine names from later labview commands (this computer only)."""
+    server = socket.create_server(("127.0.0.1", 0))
+    os.makedirs(labctl.path("run"), exist_ok=True)
+    with open(port_file(), "w") as f:
+        f.write(str(server.getsockname()[1]))
+
+    def serve():
+        while True:
+            try:
+                c, _ = server.accept()
+                with c:
+                    c.settimeout(2)
+                    lines = c.makefile("r")
+                    if lines.readline(100).strip() != HELLO:
+                        continue
+                    names = lines.readline(4000).split()
+                    for n in names:
+                        labctl.load_machine(n)              # only machines that exist
+                    requests.put(names)
+                    c.sendall((HELLO + "\n").encode())
+            except (OSError, ValueError, labctl.LabError):
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1]
+
+
+def forget(port):
+    """Removes the port file, unless a newer window has replaced it."""
+    try:
+        with open(port_file()) as f:
+            mine = f.read().strip() == str(port)
+        if mine:
+            os.remove(port_file())
+    except OSError:
+        pass
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="labview", description=BANNER, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("name", help="the machine")
+    ap.add_argument("names", nargs="+", metavar="name", help="the machines, a tab each")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between screenshots without VNC")
     ap.add_argument("--zoom", type=float, choices=[0.5, 1.0], default=1.0, help="start at this zoom (the 1x/0.5x button switches)")
+    ap.add_argument("--new-window", action="store_true", help="open another window instead of adding tabs to the open one")
     args = ap.parse_args(argv)
     try:
-        labctl.load_machine(args.name)
+        for n in args.names:
+            labctl.load_machine(n)
     except labctl.LabError as e:
         print(f"labview: {e}", file=sys.stderr)
         return 1
-    frame = Frame()
-
-    def reader():
-        """Watches the machine for as long as the window is open: when it
-        stops, waits for it to start again and picks it up (VNC or
-        screenshots, whichever that run has)."""
-        while not frame.done:
-            st = labctl.run_state(args.name)
-            if not st:
-                with frame.lock:
-                    frame.status = "the machine has stopped"
-                time.sleep(1)
-                continue
-            try:
-                if st.get("vnc"):
-                    vnc_reader(st["vnc"], frame)
-                elif st.get("engine") == "vbox" and rdpview and rdp_reader(args.name, frame):
-                    pass
-                else:
-                    screendump_reader(args.name, frame, args.interval)
-            except (OSError, ConnectionError) as e:
-                time.sleep(1)
-                if labctl.run_state(args.name):     # still running: VNC may not be up yet
-                    with frame.lock:
-                        frame.status = f"reconnecting ({e.__class__.__name__})"
-            time.sleep(0.5)
-
-    threading.Thread(target=reader, daemon=True).start()
-    run_window(args.name, frame, args.zoom == 0.5)
+    if not args.new_window and hand_over(args.names):
+        return 0
+    requests = queue.Queue()
+    port = None if args.new_window else listen(requests)
+    try:
+        Window(args.names, args.interval, args.zoom == 0.5, requests).run()
+    finally:
+        if port:
+            forget(port)
     return 0
 
 
